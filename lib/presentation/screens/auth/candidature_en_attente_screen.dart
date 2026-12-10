@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import '../../../core/theme/app_colors.dart';
+import '../../../data/providers.dart';
 import '../../../core/config/app_config.dart';
 import '../../../core/utils/lanceur.dart';
 
@@ -10,11 +12,10 @@ import '../../../core/utils/lanceur.dart';
 /// et `peutAccederEspaceLivreur`). Gère les trois statuts non-finaux
 /// côté accès : enAttente, refuse, suspendu.
 ///
-/// TODO une fois Firebase branché : cet écran doit écouter en temps réel
-/// le doc candidatures/{userId} (Firestore listener) et rediriger
-/// automatiquement vers /livreur/accueil dès que statut passe à 'valide',
-/// sans que l'utilisateur ait à relancer l'app.
-class CandidatureEnAttenteScreen extends StatelessWidget {
+/// Le statut est lu en temps réel dans utilisateurs/{uid}.statutCandidature
+/// (le paramètre `statut` ne sert que de valeur de secours). Dès que l'admin
+/// passe le statut à 'valide', le routeur ouvre /livreur/accueil tout seul.
+class CandidatureEnAttenteScreen extends ConsumerWidget {
   final StatutAffichage statut;
   final String? motifRefus;
 
@@ -25,7 +26,16 @@ class CandidatureEnAttenteScreen extends StatelessWidget {
   });
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
+    final profil = ref
+        .watch(profilUtilisateurProvider)
+        .maybeWhen(data: (p) => p, orElse: () => null);
+    final statut = switch (profil?.statutCandidature) {
+      'refuse' => StatutAffichage.refuse,
+      'suspendu' => StatutAffichage.suspendu,
+      'en_attente' => StatutAffichage.enAttente,
+      _ => this.statut,
+    };
     final config = _configurationPour(statut, motifRefus);
 
     return Scaffold(
@@ -129,14 +139,36 @@ class CandidatureEnAttenteScreen extends StatelessWidget {
               ),
               const SizedBox(height: 40),
 
-              SizedBox(
-                width: double.infinity,
-                height: 54,
-                child: ElevatedButton(
-                  onPressed: () => context.go('/inscription'),
-                  child: const Text('Retour à l\'accueil'),
+              if (statut == StatutAffichage.refuse) ...[
+                SizedBox(
+                  width: double.infinity,
+                  height: 54,
+                  child: ElevatedButton.icon(
+                    onPressed: () => context.go('/candidature-livreur'),
+                    icon: const Icon(Icons.refresh_rounded),
+                    label: const Text('Soumettre à nouveau'),
+                  ),
                 ),
-              ),
+                const SizedBox(height: 12),
+                SizedBox(
+                  width: double.infinity,
+                  height: 54,
+                  child: OutlinedButton(
+                    onPressed: () =>
+                        ref.read(authRepositoryProvider).deconnecter(),
+                    child: const Text('Se déconnecter'),
+                  ),
+                ),
+              ] else
+                SizedBox(
+                  width: double.infinity,
+                  height: 54,
+                  child: ElevatedButton(
+                    onPressed: () =>
+                        ref.read(authRepositoryProvider).deconnecter(),
+                    child: const Text('Se déconnecter'),
+                  ),
+                ),
 
               if (statut == StatutAffichage.refuse ||
                   statut == StatutAffichage.suspendu) ...[

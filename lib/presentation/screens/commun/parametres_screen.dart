@@ -4,13 +4,13 @@ import '../../../core/theme/app_colors.dart';
 
 /// Paramètres de l'application, communs au client et au livreur.
 ///
-/// TODO une fois Firebase branché :
+/// TODO :
 ///  - enregistrer les préférences de notification dans
 ///    utilisateurs/{uid}/preferences et le thème/la langue en local
 ///    (shared_preferences) ;
-///  - la suppression de compte passe par une Cloud Function qui
-///    anonymise ou supprime les données (Auth + Firestore + Storage) et
-///    refuse s'il reste une mission en cours ou un solde à retirer.
+///  - la suppression de compte passera par une Cloud Function (plan Blaze)
+///    qui supprime les données (Auth + Firestore + Storage) et refuse s'il
+///    reste une mission en cours ou un solde à retirer.
 class ParametresScreen extends StatefulWidget {
   const ParametresScreen({super.key});
 
@@ -108,7 +108,14 @@ class _ParametresScreenState extends State<ParametresScreen> {
       ),
     );
     controller.dispose();
-    if (confirme == true && mounted) context.go('/inscription');
+    if (confirme == true && mounted) {
+      _info(
+        'Suppression du compte',
+        'La suppression en ligne arrive bientôt. En attendant, contacte le '
+            'support depuis « Aide et support » : nous supprimerons ton '
+            'compte et tes données.',
+      );
+    }
   }
 
   @override

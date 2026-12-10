@@ -1,19 +1,20 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../../data/providers.dart';
 import '../theme/app_colors.dart';
 
-/// Feuille "Signaler un problème" sur une mission terminée.
-///
-/// TODO une fois Firebase branché : créer signalements/{id} via une Cloud
-/// Function (missionId, uid, motif, détails), jamais modifiable ensuite
-/// par l'utilisateur ; l'équipe Livo le traite depuis le back-office.
-Future<void> afficherSignalement(BuildContext context) async {
+/// Feuille « Signaler un problème ». Crée signalements/{id}
+/// (statut « ouvert », non modifiable ensuite par l'utilisateur ;
+/// l'équipe Livo le traite depuis le back-office).
+Future<void> afficherSignalement(BuildContext context,
+    {String? missionId}) async {
   final envoye = await showModalBottomSheet<bool>(
     context: context,
     isScrollControlled: true,
     backgroundColor: AppColors.surface,
     shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(24))),
-    builder: (_) => const _FeuilleSignalement(),
+    builder: (_) => _FeuilleSignalement(missionId: missionId),
   );
   if (envoye == true && context.mounted) {
     ScaffoldMessenger.of(context).showSnackBar(
@@ -25,14 +26,16 @@ Future<void> afficherSignalement(BuildContext context) async {
   }
 }
 
-class _FeuilleSignalement extends StatefulWidget {
-  const _FeuilleSignalement();
+class _FeuilleSignalement extends ConsumerStatefulWidget {
+  final String? missionId;
+  const _FeuilleSignalement({this.missionId});
 
   @override
-  State<_FeuilleSignalement> createState() => _FeuilleSignalementState();
+  ConsumerState<_FeuilleSignalement> createState() =>
+      _FeuilleSignalementState();
 }
 
-class _FeuilleSignalementState extends State<_FeuilleSignalement> {
+class _FeuilleSignalementState extends ConsumerState<_FeuilleSignalement> {
   static const _motifs = [
     'Colis abîmé ou manquant',
     'Livreur en retard',
@@ -42,12 +45,33 @@ class _FeuilleSignalementState extends State<_FeuilleSignalement> {
   ];
 
   String? _motif;
+  bool _envoi = false;
   final _details = TextEditingController();
 
   @override
   void dispose() {
     _details.dispose();
     super.dispose();
+  }
+
+  Future<void> _envoyer() async {
+    final uid = ref.read(uidConnecteProvider);
+    if (uid == null || _motif == null) return;
+    setState(() => _envoi = true);
+    try {
+      await ref.read(compteRepositoryProvider).signaler(
+            uid: uid,
+            missionId: widget.missionId,
+            motif: _motif!,
+            details: _details.text,
+          );
+      if (mounted) Navigator.pop(context, true);
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _envoi = false);
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('Envoi impossible. Vérifie ta connexion.')));
+    }
   }
 
   @override
@@ -85,9 +109,14 @@ class _FeuilleSignalementState extends State<_FeuilleSignalement> {
               width: double.infinity,
               height: 54,
               child: ElevatedButton(
-                onPressed:
-                    _motif == null ? null : () => Navigator.pop(context, true),
-                child: const Text('Envoyer'),
+                onPressed: (_motif == null || _envoi) ? null : _envoyer,
+                child: _envoi
+                    ? const SizedBox(
+                        width: 22,
+                        height: 22,
+                        child: CircularProgressIndicator(
+                            strokeWidth: 2, color: Colors.white))
+                    : const Text('Envoyer'),
               ),
             ),
           ],

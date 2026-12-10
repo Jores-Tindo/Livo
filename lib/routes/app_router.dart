@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
@@ -28,29 +29,44 @@ import '../presentation/screens/commun/modifier_profil_screen.dart';
 import '../presentation/screens/commun/aide_support_screen.dart';
 import '../presentation/screens/commun/notifications_screen.dart';
 import '../presentation/screens/commun/parametres_screen.dart';
-import '../presentation/screens/commun/suivi_destinataire_screen.dart';
 import '../presentation/screens/onboarding/splash_screen.dart';
 import '../presentation/screens/onboarding/onboarding_screen.dart';
 import '../domain/entities/utilisateur.dart';
+import '../data/providers.dart';
+import '../domain/entities/brouillon_mission.dart';
+import 'auth_redirect.dart';
 import '../presentation/screens/livreur/confirmation_livraison_screen.dart';
 import '../presentation/screens/livreur/retrait_screen.dart';
 import '../presentation/screens/auth/mot_de_passe_oublie_screen.dart';
-import '../presentation/screens/auth/verification_otp_screen.dart';
-import '../presentation/screens/auth/nouveau_mot_de_passe_screen.dart';
+import '../presentation/screens/livreur/mes_avis_screen.dart';
 
 /// Centraliser la navigation ici évite deux problèmes fréquents :
 /// 1. Un utilisateur qui accède à un écran livreur alors qu'il est client
 ///    (ou pire, un compte livreur non validé qui accède aux missions)
 /// 2. Des routes dupliquées/incohérentes éparpillées dans les widgets
 final appRouterProvider = Provider<GoRouter>((ref) {
+  // Chaque changement de compte ou de profil relance la redirection.
+  final rafraichir = ValueNotifier<int>(0);
+  ref.listen(etatAuthProvider, (_, __) => rafraichir.value++);
+  ref.listen(profilUtilisateurProvider, (_, __) => rafraichir.value++);
+  ref.onDispose(rafraichir.dispose);
+
   return GoRouter(
     initialLocation: '/splash',
-    // TODO : une fois Firebase branché, ajouter ici la logique de
-    // redirection selon l'état d'authentification :
-    //   - non connecté -> /inscription
-    //   - role == livreur && statutCandidature != 'valide' -> /candidature-en-attente
-    //   - role == client -> /client/accueil
-    //   - role == livreur (valide) -> /livreur/accueil
+    refreshListenable: rafraichir,
+    redirect: (context, state) {
+      final auth = ref.read(etatAuthProvider);
+      // Tant que Firebase n'a pas répondu, on ne décide rien.
+      if (auth.isLoading) return null;
+
+      final profil = ref.read(profilUtilisateurProvider);
+      return redirectionAuth(
+        connecte: auth.maybeWhen(data: (u) => u != null, orElse: () => false),
+        profilCharge: profil.hasValue,
+        profil: profil.maybeWhen(data: (p) => p, orElse: () => null),
+        chemin: state.uri.path,
+      );
+    },
     routes: [
       GoRoute(
         path: '/inscription',
@@ -82,7 +98,13 @@ final appRouterProvider = Provider<GoRouter>((ref) {
       ),
       GoRoute(
         path: '/client/liste-livreurs',
-        builder: (context, state) => const ListeLivreursScreen(),
+        builder: (context, state) {
+          final e = state.extra;
+          return ListeLivreursScreen(
+            brouillon: e is BrouillonMission ? e : null,
+            missionId: e is String ? e : null,
+          );
+        },
       ),
       GoRoute(
         path: '/client/livreurs-disponibles',
@@ -91,10 +113,8 @@ final appRouterProvider = Provider<GoRouter>((ref) {
       ),
       GoRoute(
         path: '/client/proposition-envoyee',
-        builder: (context, state) {
-          final nomLivreur = state.extra as String? ?? 'ce livreur';
-          return PropositionEnvoyeeScreen(nomLivreur: nomLivreur);
-        },
+        builder: (context, state) =>
+            PropositionEnvoyeeScreen(missionId: (state.extra as String?) ?? ''),
       ),
       GoRoute(
         path: '/livreur/accueil',
@@ -102,30 +122,17 @@ final appRouterProvider = Provider<GoRouter>((ref) {
       ),
       GoRoute(
         path: '/livreur/mission-proposee',
-        builder: (context, state) {
-          final donnees = state.extra as Map<String, dynamic>? ?? {};
-          return MissionProposeeScreen(
-            nomClient: donnees['nomClient'] as String? ?? 'Client',
-            adresseDepart: donnees['adresseDepart'] as String? ?? '—',
-            adresseArrivee: donnees['adresseArrivee'] as String? ?? '—',
-            distanceKm: (donnees['distanceKm'] as num?)?.toDouble() ?? 0,
-            montant: donnees['montant'] as int? ?? 0,
-            description: donnees['description'] as String? ?? '—',
-          );
-        },
+        builder: (context, state) =>
+            MissionProposeeScreen(missionId: (state.extra as String?) ?? ''),
       ),
       GoRoute(
         path: '/livreur/mission-en-cours',
-        builder: (context, state) {
-          final donnees = state.extra as Map<String, dynamic>? ?? {};
-          return MissionEnCoursScreen(
-            nomClient: donnees['nomClient'] as String? ?? 'Client',
-            adresseDepart: donnees['adresseDepart'] as String? ?? '—',
-            adresseArrivee: donnees['adresseArrivee'] as String? ?? '—',
-            montant: donnees['montant'] as int? ?? 0,
-            description: donnees['description'] as String? ?? '—',
-          );
-        },
+        builder: (context, state) =>
+            MissionEnCoursScreen(missionId: (state.extra as String?) ?? ''),
+      ),
+      GoRoute(
+        path: '/livreur/mes-avis',
+        builder: (context, state) => const MesAvisScreen(),
       ),
       GoRoute(
         path: '/candidature-en-attente',
@@ -169,47 +176,23 @@ final appRouterProvider = Provider<GoRouter>((ref) {
       ),
       GoRoute(
         path: '/client/suivi',
-        builder: (context, state) {
-          final donnees = state.extra as Map<String, dynamic>? ?? {};
-          return SuiviLivraisonScreen(
-            nomLivreur: donnees['nomLivreur'] as String? ?? 'Livreur',
-            adresseDepart: donnees['adresseDepart'] as String? ?? '—',
-            adresseArrivee: donnees['adresseArrivee'] as String? ?? '—',
-            montant: donnees['montant'] as int? ?? 0,
-          );
-        },
+        builder: (context, state) =>
+            SuiviLivraisonScreen(missionId: (state.extra as String?) ?? ''),
       ),
       GoRoute(
         path: '/client/paiement',
-        builder: (context, state) {
-          final donnees = state.extra as Map<String, dynamic>? ?? {};
-          return PaiementScreen(
-            nomLivreur: donnees['nomLivreur'] as String? ?? 'Livreur',
-            montant: donnees['montant'] as int? ?? 0,
-          );
-        },
+        builder: (context, state) =>
+            PaiementScreen(missionId: (state.extra as String?) ?? ''),
       ),
       GoRoute(
         path: '/client/notation',
-        builder: (context, state) {
-          final nomLivreur = state.extra as String? ?? 'ton livreur';
-          return NotationScreen(nomLivreur: nomLivreur);
-        },
+        builder: (context, state) =>
+            NotationScreen(missionId: (state.extra as String?) ?? ''),
       ),
       GoRoute(
         path: '/client/detail-mission',
-        builder: (context, state) {
-          final donnees = state.extra as Map<String, dynamic>? ?? {};
-          return DetailMissionScreen(
-            nomLivreur: donnees['nomLivreur'] as String? ?? '—',
-            adresseDepart: donnees['adresseDepart'] as String? ?? '—',
-            adresseArrivee: donnees['adresseArrivee'] as String? ?? '—',
-            date: DateTime.tryParse(donnees['date'] as String? ?? '') ??
-                DateTime.now(),
-            montant: donnees['montant'] as int? ?? 0,
-            statut: donnees['statut'] as String? ?? 'livree',
-          );
-        },
+        builder: (context, state) =>
+            DetailMissionScreen(missionId: (state.extra as String?) ?? ''),
       ),
       GoRoute(
         path: '/splash',
@@ -224,16 +207,6 @@ final appRouterProvider = Provider<GoRouter>((ref) {
         builder: (context, state) => const ParametresScreen(),
       ),
       GoRoute(
-        path: '/suivi-destinataire',
-        builder: (context, state) {
-          final d = state.extra as Map<String, dynamic>? ?? {};
-          return SuiviDestinataireScreen(
-            nomLivreur: d['nomLivreur'] as String? ?? 'ton livreur',
-            etape: d['etape'] as int? ?? 1,
-          );
-        },
-      ),
-      GoRoute(
         path: '/notifications',
         builder: (context, state) {
           final role =
@@ -243,7 +216,8 @@ final appRouterProvider = Provider<GoRouter>((ref) {
       ),
       GoRoute(
         path: '/livreur/confirmation-livraison',
-        builder: (context, state) => const ConfirmationLivraisonScreen(),
+        builder: (context, state) => ConfirmationLivraisonScreen(
+            missionId: (state.extra as String?) ?? ''),
       ),
       GoRoute(
         path: '/livreur/retrait',
@@ -253,20 +227,6 @@ final appRouterProvider = Provider<GoRouter>((ref) {
       GoRoute(
         path: '/mot-de-passe-oublie',
         builder: (context, state) => const MotDePasseOublieScreen(),
-      ),
-      GoRoute(
-        path: '/verification-otp',
-        builder: (context, state) {
-          final d = state.extra as Map<String, dynamic>? ?? {};
-          return VerificationOtpScreen(
-            telephone: d['telephone'] as String? ?? '',
-            suite: d['suite'] as String? ?? 'inscription',
-          );
-        },
-      ),
-      GoRoute(
-        path: '/nouveau-mot-de-passe',
-        builder: (context, state) => const NouveauMotDePasseScreen(),
       ),
     ],
   );

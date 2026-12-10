@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import '../../../core/theme/app_colors.dart';
+import '../../../data/providers.dart';
 import '../../../domain/entities/utilisateur.dart';
 
 /// Deuxième étape de l'inscription : choix du rôle. Même langage visuel
@@ -8,16 +10,45 @@ import '../../../domain/entities/utilisateur.dart';
 /// structure Column + Expanded + SingleChildScrollView pour ne jamais
 /// déborder, quelle que soit la hauteur de l'écran ou la taille de police
 /// système choisie par l'utilisateur.
-class RoleSelectionScreen extends StatelessWidget {
+class RoleSelectionScreen extends ConsumerStatefulWidget {
   const RoleSelectionScreen({super.key});
 
-  void _choisirRole(BuildContext context, RoleUtilisateur role) {
-    // TODO : une fois Firebase branché, écrire role dans users/{uid}
-    // via AuthController avant de naviguer.
-    if (role == RoleUtilisateur.client) {
-      context.go('/client/accueil');
-    } else {
-      context.push('/candidature-livreur');
+  @override
+  ConsumerState<RoleSelectionScreen> createState() =>
+      _RoleSelectionScreenState();
+}
+
+class _RoleSelectionScreenState extends ConsumerState<RoleSelectionScreen> {
+  bool _enCours = false;
+
+  /// Enregistre le rôle (une seule fois : les règles Firestore refusent un
+  /// changement ultérieur), puis ouvre l'espace correspondant.
+  Future<void> _choisirRole(RoleUtilisateur role) async {
+    if (_enCours) return;
+    final uid = ref.read(firebaseAuthProvider).currentUser?.uid;
+    if (uid == null) {
+      context.go('/connexion');
+      return;
+    }
+
+    setState(() => _enCours = true);
+    try {
+      await ref.read(utilisateurRepositoryProvider).choisirRole(uid, role);
+      if (!mounted) return;
+      context.go(role == RoleUtilisateur.client
+          ? '/client/accueil'
+          : '/candidature-livreur');
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+              'Impossible d\'enregistrer ton choix. Vérifie ta connexion et réessaie.'),
+          backgroundColor: AppColors.danger,
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _enCours = false);
     }
   }
 
@@ -118,8 +149,7 @@ class RoleSelectionScreen extends StatelessWidget {
                             'Envoie un colis, trouve un livreur disponible près de toi',
                         icone: Icons.local_shipping_outlined,
                         couleur: AppColors.primary,
-                        onTap: () =>
-                            _choisirRole(context, RoleUtilisateur.client),
+                        onTap: () => _choisirRole(RoleUtilisateur.client),
                       ),
                       const SizedBox(height: 16),
                       _CarteRole(
@@ -128,8 +158,7 @@ class RoleSelectionScreen extends StatelessWidget {
                             'Rejoins Livo et gagne de l\'argent en effectuant des livraisons',
                         icone: Icons.two_wheeler_outlined,
                         couleur: AppColors.accent,
-                        onTap: () =>
-                            _choisirRole(context, RoleUtilisateur.livreur),
+                        onTap: () => _choisirRole(RoleUtilisateur.livreur),
                       ),
                     ],
                   ),

@@ -1,24 +1,36 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import '../../../core/theme/app_colors.dart';
+import '../../../data/providers.dart';
+import '../../../domain/entities/mission.dart';
 import '../../../domain/entities/utilisateur.dart';
 
-/// Contenu de l'onglet Accueil pour un livreur. Pas de Scaffold propre —
-/// ce widget est affiché comme page dans LivreurShellScreen.
-///
-/// TODO une fois Firebase branché : le toggle disponibilité doit écrire
-/// `disponible: bool` sur le doc `livreurs/{uid}`, et la liste des
-/// missions proposées doit écouter en temps réel les missions dont
-/// `statut == 'proposee' && livreurId == uid` (voir cahier des charges 2.4).
-class LivreurAccueilScreen extends StatefulWidget {
+String _fcfa(int valeur) {
+  final s = valeur.toString();
+  final b = StringBuffer();
+  for (var i = 0; i < s.length; i++) {
+    if (i > 0 && (s.length - i) % 3 == 0) b.write(' ');
+    b.write(s[i]);
+  }
+  return '$b F';
+}
+
+/// Onglet Accueil du livreur (affiché dans LivreurShellScreen, pas de
+/// Scaffold propre). Disponibilité, missions proposées et résumé du jour
+/// viennent de Firestore en temps réel.
+class LivreurAccueilScreen extends ConsumerStatefulWidget {
   const LivreurAccueilScreen({super.key});
 
   @override
-  State<LivreurAccueilScreen> createState() => _LivreurAccueilScreenState();
+  ConsumerState<LivreurAccueilScreen> createState() =>
+      _LivreurAccueilScreenState();
 }
 
-class _LivreurAccueilScreenState extends State<LivreurAccueilScreen> {
-  bool _disponible = true;
+class _LivreurAccueilScreenState extends ConsumerState<LivreurAccueilScreen> {
+  /// Propositions déjà ouvertes automatiquement (pour ne pas les rouvrir).
+  final _dejaOuvertes = <String>{};
+  bool _majDisponibilite = false;
 
   String get _salutation {
     final heure = DateTime.now().hour;
@@ -27,15 +39,68 @@ class _LivreurAccueilScreenState extends State<LivreurAccueilScreen> {
     return 'Bonsoir';
   }
 
+  Future<void> _changerDisponibilite(bool valeur) async {
+    final uid = ref.read(uidConnecteProvider);
+    if (uid == null || _majDisponibilite) return;
+    setState(() => _majDisponibilite = true);
+    try {
+      await ref
+          .read(missionRepositoryProvider)
+          .definirDisponibilite(uid, valeur);
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+            content: Text(
+                'Impossible de changer ta disponibilité. Vérifie ta connexion.')));
+      }
+    } finally {
+      if (mounted) setState(() => _majDisponibilite = false);
+    }
+  }
+
+  void _ouvrirProposition(String missionId) {
+    context.push('/livreur/mission-proposee', extra: missionId);
+  }
+
   @override
   Widget build(BuildContext context) {
+    // Ouvre automatiquement l'écran dès qu'une nouvelle mission arrive.
+    ref.listen<AsyncValue<List<Mission>>>(missionsProposeesProvider,
+        (_, suivant) {
+      final liste =
+          suivant.maybeWhen(data: (l) => l, orElse: () => const <Mission>[]);
+      for (final m in liste) {
+        if (_dejaOuvertes.add(m.id)) {
+          if (ModalRoute.of(context)?.isCurrent ?? false) {
+            _ouvrirProposition(m.id);
+          }
+          break;
+        }
+      }
+    });
+
+    final disponible = ref
+        .watch(disponibiliteLivreurProvider)
+        .maybeWhen(data: (v) => v, orElse: () => false);
+    final proposees = ref.watch(missionsProposeesProvider);
+    final active = ref
+        .watch(missionActiveLivreurProvider)
+        .maybeWhen(data: (m) => m, orElse: () => null);
+    final livrees = ref
+        .watch(livreesDuJourProvider)
+        .maybeWhen(data: (l) => l, orElse: () => const <Mission>[]);
+    final gains = livrees.fold<int>(0, (s, m) => s + m.montant);
+    final nonLues = ref
+        .watch(notificationsProvider)
+        .maybeWhen(data: (l) => l.where((n) => !n.lu).length, orElse: () => 0);
+
     return Container(
       color: AppColors.background,
       child: SafeArea(
         bottom: false,
         child: CustomScrollView(
           slivers: [
-            // --- En-tête avec toggle disponibilité ---
+            // --- En-tête ---
             SliverToBoxAdapter(
               child: Padding(
                 padding: const EdgeInsets.fromLTRB(24, 16, 24, 8),
@@ -67,7 +132,7 @@ class _LivreurAccueilScreenState extends State<LivreurAccueilScreen> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Text('$_salutation 👋',
+                          Text('$_salutation ',
                               style: Theme.of(context).textTheme.bodyMedium),
                           Text('Prêt à livrer ?',
                               style: Theme.of(context).textTheme.titleLarge),
@@ -76,7 +141,7 @@ class _LivreurAccueilScreenState extends State<LivreurAccueilScreen> {
                     ),
                     _BoutonIcone(
                       icone: Icons.notifications_none_rounded,
-                      badge: true,
+                      badge: nonLues > 0,
                       onTap: () => context.push('/notifications',
                           extra: RoleUtilisateur.livreur),
                     ),
@@ -85,16 +150,30 @@ class _LivreurAccueilScreenState extends State<LivreurAccueilScreen> {
               ),
             ),
 
-            // --- Carte de disponibilité ---
+            // --- Disponibilité ---
             SliverToBoxAdapter(
               child: Padding(
                 padding: const EdgeInsets.fromLTRB(24, 16, 24, 8),
                 child: _CarteDisponibilite(
-                  disponible: _disponible,
-                  onChanged: (valeur) => setState(() => _disponible = valeur),
+                  disponible: disponible,
+                  enCours: _majDisponibilite,
+                  onChanged: _changerDisponibilite,
                 ),
               ),
             ),
+
+            // --- Mission en cours ---
+            if (active != null)
+              SliverToBoxAdapter(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(24, 16, 24, 0),
+                  child: _CarteMissionActive(
+                    mission: active,
+                    onTap: () => context.push('/livreur/mission-en-cours',
+                        extra: active.id),
+                  ),
+                ),
+              ),
 
             // --- Résumé du jour ---
             SliverToBoxAdapter(
@@ -108,20 +187,20 @@ class _LivreurAccueilScreenState extends State<LivreurAccueilScreen> {
               child: Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 24),
                 child: Row(
-                  children: const [
+                  children: [
                     Expanded(
                       child: _CarteStat(
                         icone: Icons.payments_outlined,
-                        valeur: '12 500 F',
-                        label: 'Gains du jour',
+                        valeur: _fcfa(gains),
+                        label: 'Montant des courses',
                         couleur: AppColors.primary,
                       ),
                     ),
-                    SizedBox(width: 12),
+                    const SizedBox(width: 12),
                     Expanded(
                       child: _CarteStat(
                         icone: Icons.local_shipping_outlined,
-                        valeur: '6',
+                        valeur: '${livrees.length}',
                         label: 'Livraisons',
                         couleur: AppColors.info,
                       ),
@@ -131,71 +210,57 @@ class _LivreurAccueilScreenState extends State<LivreurAccueilScreen> {
               ),
             ),
 
-            // --- Missions proposées (si dispo) ---
-            if (_disponible) ...[
+            // --- Missions proposées ---
+            if (disponible) ...[
               SliverToBoxAdapter(
                 child: Padding(
                   padding: const EdgeInsets.fromLTRB(24, 28, 24, 12),
-                  child: Text('Mission proposée',
+                  child: Text('Missions proposées',
                       style: Theme.of(context).textTheme.titleLarge),
                 ),
               ),
               SliverToBoxAdapter(
                 child: Padding(
                   padding: const EdgeInsets.fromLTRB(24, 0, 24, 32),
-                  child: _CarteMissionProposee(
-                    onTap: () => context.push(
-                      '/livreur/mission-proposee',
-                      extra: {
-                        'nomClient': 'Esther K.',
-                        'adresseDepart': 'Carrefour Houeyiho, Cotonou',
-                        'adresseArrivee': 'Rue 234, Akpakpa, Cotonou',
-                        'distanceKm': 3.4,
-                        'montant': 1200,
-                        'description': 'Un petit carton (documents)',
-                      },
+                  child: proposees.when(
+                    loading: () => const Padding(
+                      padding: EdgeInsets.all(24),
+                      child: Center(child: CircularProgressIndicator()),
                     ),
+                    error: (_, __) => const _CarteInfo(
+                      icone: Icons.wifi_off_rounded,
+                      titre: 'Chargement impossible',
+                      texte: 'Vérifie ta connexion internet.',
+                    ),
+                    data: (liste) => liste.isEmpty
+                        ? const _CarteInfo(
+                            icone: Icons.hourglass_empty_rounded,
+                            titre: 'En attente de missions',
+                            texte:
+                                'Reste en ligne : une demande s\'ouvrira ici dès qu\'un client te choisit.',
+                          )
+                        : Column(
+                            children: [
+                              for (final m in liste) ...[
+                                _CarteMissionProposee(
+                                  mission: m,
+                                  onTap: () => _ouvrirProposition(m.id),
+                                ),
+                                const SizedBox(height: 12),
+                              ],
+                            ],
+                          ),
                   ),
                 ),
               ),
             ] else
-              SliverToBoxAdapter(
+              const SliverToBoxAdapter(
                 child: Padding(
-                  padding: const EdgeInsets.fromLTRB(24, 32, 24, 32),
-                  child: Container(
-                    padding: const EdgeInsets.all(28),
-                    decoration: BoxDecoration(
-                      color: AppColors.surface,
-                      borderRadius: BorderRadius.circular(20),
-                      border: Border.all(color: AppColors.border),
-                    ),
-                    child: Column(
-                      children: [
-                        Container(
-                          width: 56,
-                          height: 56,
-                          decoration: BoxDecoration(
-                            color:
-                                AppColors.textSecondary.withValues(alpha: 0.08),
-                            shape: BoxShape.circle,
-                          ),
-                          child: const Icon(Icons.bedtime_outlined,
-                              size: 26, color: AppColors.textSecondary),
-                        ),
-                        const SizedBox(height: 14),
-                        Text(
-                          'Tu es hors ligne',
-                          style: Theme.of(context).textTheme.bodyLarge,
-                          textAlign: TextAlign.center,
-                        ),
-                        const SizedBox(height: 4),
-                        Text(
-                          'Active ta disponibilité pour recevoir des missions',
-                          style: Theme.of(context).textTheme.bodyMedium,
-                          textAlign: TextAlign.center,
-                        ),
-                      ],
-                    ),
+                  padding: EdgeInsets.fromLTRB(24, 32, 24, 32),
+                  child: _CarteInfo(
+                    icone: Icons.bedtime_outlined,
+                    titre: 'Tu es hors ligne',
+                    texte: 'Active ta disponibilité pour recevoir des missions',
                   ),
                 ),
               ),
@@ -250,10 +315,13 @@ class _BoutonIcone extends StatelessWidget {
 
 class _CarteDisponibilite extends StatelessWidget {
   final bool disponible;
+  final bool enCours;
   final ValueChanged<bool> onChanged;
 
   const _CarteDisponibilite(
-      {required this.disponible, required this.onChanged});
+      {required this.disponible,
+      required this.enCours,
+      required this.onChanged});
 
   @override
   Widget build(BuildContext context) {
@@ -322,11 +390,67 @@ class _CarteDisponibilite extends StatelessWidget {
               ],
             ),
           ),
-          Switch(
-            value: disponible,
-            onChanged: onChanged,
-            activeThumbColor: Colors.white,
-            activeTrackColor: Colors.white.withValues(alpha: 0.4),
+          if (enCours)
+            const Padding(
+              padding: EdgeInsets.all(12),
+              child: SizedBox(
+                width: 22,
+                height: 22,
+                child: CircularProgressIndicator(
+                    strokeWidth: 2.5, color: Colors.white),
+              ),
+            )
+          else
+            Switch(
+              value: disponible,
+              onChanged: onChanged,
+              activeThumbColor: Colors.white,
+              activeTrackColor: Colors.white.withValues(alpha: 0.4),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _CarteMissionActive extends StatelessWidget {
+  final Mission mission;
+  final VoidCallback onTap;
+  const _CarteMissionActive({required this.mission, required this.onTap});
+
+  @override
+  Widget build(BuildContext context) {
+    final etape = mission.statut == 'acceptee'
+        ? 'En route vers la collecte'
+        : 'En route vers la livraison';
+    return Container(
+      padding: const EdgeInsets.all(18),
+      decoration: BoxDecoration(
+        color: AppColors.accent.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(color: AppColors.accent.withValues(alpha: 0.5)),
+      ),
+      child: Row(
+        children: [
+          const Icon(Icons.navigation_rounded,
+              color: AppColors.accent, size: 28),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text('Mission en cours',
+                    style: TextStyle(fontWeight: FontWeight.w700)),
+                const SizedBox(height: 2),
+                Text('$etape • ${mission.clientNom}',
+                    style: Theme.of(context).textTheme.bodySmall),
+              ],
+            ),
+          ),
+          ElevatedButton(
+            onPressed: onTap,
+            style: ElevatedButton.styleFrom(minimumSize: const Size(0, 44)),
+            child: const Text('Reprendre'),
           ),
         ],
       ),
@@ -376,9 +500,52 @@ class _CarteStat extends StatelessWidget {
   }
 }
 
+class _CarteInfo extends StatelessWidget {
+  final IconData icone;
+  final String titre;
+  final String texte;
+  const _CarteInfo(
+      {required this.icone, required this.titre, required this.texte});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(28),
+      decoration: BoxDecoration(
+        color: AppColors.surface,
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(color: AppColors.border),
+      ),
+      child: Column(
+        children: [
+          Container(
+            width: 56,
+            height: 56,
+            decoration: BoxDecoration(
+              color: AppColors.textSecondary.withValues(alpha: 0.08),
+              shape: BoxShape.circle,
+            ),
+            child: Icon(icone, size: 26, color: AppColors.textSecondary),
+          ),
+          const SizedBox(height: 14),
+          Text(titre,
+              style: Theme.of(context).textTheme.bodyLarge,
+              textAlign: TextAlign.center),
+          const SizedBox(height: 4),
+          Text(texte,
+              style: Theme.of(context).textTheme.bodyMedium,
+              textAlign: TextAlign.center),
+        ],
+      ),
+    );
+  }
+}
+
 class _CarteMissionProposee extends StatefulWidget {
+  final Mission mission;
   final VoidCallback onTap;
-  const _CarteMissionProposee({required this.onTap});
+  const _CarteMissionProposee({required this.mission, required this.onTap});
 
   @override
   State<_CarteMissionProposee> createState() => _CarteMissionProposeeState();
@@ -389,6 +556,7 @@ class _CarteMissionProposeeState extends State<_CarteMissionProposee> {
 
   @override
   Widget build(BuildContext context) {
+    final m = widget.mission;
     return GestureDetector(
       onTapDown: (_) => setState(() => _pressee = true),
       onTapUp: (_) => setState(() => _pressee = false),
@@ -434,9 +602,9 @@ class _CarteMissionProposeeState extends State<_CarteMissionProposee> {
                     ),
                   ),
                   const Spacer(),
-                  const Text('1 200 F',
-                      style:
-                          TextStyle(fontWeight: FontWeight.w700, fontSize: 16)),
+                  Text(_fcfa(m.montant),
+                      style: const TextStyle(
+                          fontWeight: FontWeight.w700, fontSize: 16)),
                 ],
               ),
               const SizedBox(height: 14),
@@ -457,15 +625,19 @@ class _CarteMissionProposeeState extends State<_CarteMissionProposee> {
                     ],
                   ),
                   const SizedBox(width: 12),
-                  const Expanded(
+                  Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text('Carrefour Houeyiho, Cotonou',
-                            style: TextStyle(fontSize: 13)),
-                        SizedBox(height: 22),
-                        Text('Rue 234, Akpakpa, Cotonou',
-                            style: TextStyle(fontSize: 13)),
+                        Text(m.departAdresse,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 13)),
+                        const SizedBox(height: 22),
+                        Text(m.arriveeAdresse,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 13)),
                       ],
                     ),
                   ),

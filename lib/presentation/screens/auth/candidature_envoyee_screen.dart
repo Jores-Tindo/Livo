@@ -1,16 +1,17 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import '../../../core/theme/app_colors.dart';
-import '../../../core/config/app_config.dart';
+import '../../../data/providers.dart';
 
 /// Écran affiché juste après la soumission du formulaire de candidature
 /// livreur. Pas de formulaire ici — juste une confirmation rassurante
 /// et un rappel du délai de traitement (voir cahier des charges 2.2).
-class CandidatureEnvoyeeScreen extends StatelessWidget {
+class CandidatureEnvoyeeScreen extends ConsumerWidget {
   const CandidatureEnvoyeeScreen({super.key});
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     return Scaffold(
       backgroundColor: AppColors.background,
       body: SafeArea(
@@ -125,34 +126,18 @@ class CandidatureEnvoyeeScreen extends StatelessWidget {
                 width: double.infinity,
                 height: 54,
                 child: ElevatedButton(
-                  onPressed: () => context.go('/inscription'),
-                  child: const Text('Retour à l\'accueil'),
+                  onPressed: () => context.go('/candidature-en-attente'),
+                  child: const Text('Suivre ma candidature'),
                 ),
               ),
               const SizedBox(height: 12),
 
+              // Dès que l'admin valide le dossier, le routeur ouvre
+              // automatiquement l'espace livreur.
               TextButton(
-                onPressed: () => context.push('/candidature-en-attente'),
-                child: const Text('Suivre ma candidature'),
+                onPressed: () => ref.read(authRepositoryProvider).deconnecter(),
+                child: const Text('Se déconnecter'),
               ),
-
-              // --- Accès temporaire pour prévisualiser l'espace livreur ---
-              // TODO : SUPPRIMER ce bouton une fois Firebase/Auth branché.
-              // Il ne sert qu'à tester l'UI livreur avant que la validation
-              // de candidature (statut == 'valide') ne débloque vraiment
-              // l'accès, comme prévu au cahier des charges.
-              if (AppConfig.modeDemo) ...[
-                const SizedBox(height: 24),
-                TextButton.icon(
-                  onPressed: () => context.go('/livreur/accueil'),
-                  icon: const Icon(Icons.visibility_outlined,
-                      size: 18, color: AppColors.textSecondary),
-                  label: const Text(
-                    '(Démo) Voir l\'espace livreur',
-                    style: TextStyle(color: AppColors.textSecondary),
-                  ),
-                ),
-              ],
             ],
           ),
         ),

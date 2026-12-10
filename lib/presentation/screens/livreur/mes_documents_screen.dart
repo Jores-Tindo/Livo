@@ -1,54 +1,23 @@
 import 'package:flutter/material.dart';
-import 'package:image_picker/image_picker.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 import '../../../core/theme/app_colors.dart';
+import '../../../data/providers.dart';
+import '../../../domain/entities/fiche_livreur.dart';
 
-enum _StatutDocument { valide, enAttente, refuse }
-
-class _Document {
-  final String titre;
-  final String sousTitre;
-  final IconData icone;
-  final _StatutDocument statut;
-
-  const _Document(
-      {required this.titre,
-      required this.sousTitre,
-      required this.icone,
-      required this.statut});
-}
-
-const _documentsMock = [
-  _Document(
-    titre: 'Pièce d\'identité',
-    sousTitre: 'CNI, passeport ou carte consulaire',
-    icone: Icons.badge_outlined,
-    statut: _StatutDocument.valide,
-  ),
-  _Document(
-    titre: 'Permis de conduire',
-    sousTitre: 'Requis pour moto/voiture',
-    icone: Icons.motorcycle_outlined,
-    statut: _StatutDocument.valide,
-  ),
-  _Document(
-    titre: 'Photo du véhicule',
-    sousTitre: 'Vue de face avec plaque visible',
-    icone: Icons.photo_camera_outlined,
-    statut: _StatutDocument.enAttente,
-  ),
-];
-
-/// Liste des documents du livreur avec leur statut de vérification.
+/// État réel du dossier du livreur (candidatures/{uid} + statut du profil).
 ///
-/// TODO une fois Firebase branché : lire livreurs/{uid}.documents et
-/// permettre de re-uploader un document refusé vers Firebase Storage
-/// (le nouveau fichier doit repasser en 'enAttente' jusqu'à revalidation
-/// admin — jamais 'valide' côté client).
-class MesDocumentsScreen extends StatelessWidget {
+/// LIMITE SPARK : Firebase Storage n'est pas disponible, donc les fichiers
+/// ne peuvent pas encore être renvoyés depuis l'app.
+class MesDocumentsScreen extends ConsumerWidget {
   const MesDocumentsScreen({super.key});
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
+    final statut = ref.watch(profilUtilisateurProvider).maybeWhen(
+        data: (p) => p?.statutCandidature ?? 'aucune', orElse: () => 'aucune');
+    final async = ref.watch(candidatureProvider);
+
     return Scaffold(
       backgroundColor: AppColors.background,
       appBar: AppBar(
@@ -58,52 +27,162 @@ class MesDocumentsScreen extends StatelessWidget {
         foregroundColor: AppColors.textPrimary,
       ),
       body: SafeArea(
-        child: ListView.separated(
-          padding: const EdgeInsets.fromLTRB(24, 8, 24, 24),
-          itemCount: _documentsMock.length,
-          separatorBuilder: (_, __) => const SizedBox(height: 12),
-          itemBuilder: (context, index) =>
-              _CarteDocument(document: _documentsMock[index]),
+        child: async.when(
+          loading: () => const Center(child: CircularProgressIndicator()),
+          error: (_, __) =>
+              const Center(child: Text('Impossible de charger ton dossier.')),
+          data: (candidature) {
+            final docs = candidature?['documents'] is Map
+                ? (candidature!['documents'] as Map).cast<String, dynamic>()
+                : <String, dynamic>{};
+            final vehicule = candidature?['vehicule'] is Map
+                ? (candidature!['vehicule'] as Map)['type'] as String?
+                : null;
+            final libelleVehicule = FicheLivreur(
+              uid: '',
+              nom: '',
+              typeVehicule: FicheLivreur.normaliserVehicule(vehicule),
+              immatriculation: null,
+              zones: const [],
+              note: 0,
+              nombreLivraisons: 0,
+              disponible: false,
+              valide: false,
+            ).libelleVehicule;
+
+            final items = [
+              _Doc('Pièce d\'identité', 'CNI, passeport ou carte consulaire',
+                  Icons.badge_outlined, docs['pieceIdentiteFournie'] == true),
+              _Doc(
+                  'Photo de profil',
+                  'Visage bien visible',
+                  Icons.face_retouching_natural_outlined,
+                  docs['photoProfilFournie'] == true),
+              _Doc(
+                  'Véhicule déclaré',
+                  vehicule == null ? 'Non renseigné' : libelleVehicule,
+                  Icons.two_wheeler_outlined,
+                  vehicule != null),
+            ];
+
+            return ListView(
+              padding: const EdgeInsets.fromLTRB(24, 8, 24, 24),
+              children: [
+                _BandeauStatut(statut: statut),
+                const SizedBox(height: 16),
+                for (final d in items) ...[
+                  _CarteDocument(doc: d, statut: statut),
+                  const SizedBox(height: 12),
+                ],
+              ],
+            );
+          },
         ),
       ),
     );
   }
 }
 
-class _CarteDocument extends StatelessWidget {
-  final _Document document;
-  const _CarteDocument({required this.document});
+class _Doc {
+  final String titre;
+  final String sousTitre;
+  final IconData icone;
+  final bool fourni;
+  const _Doc(this.titre, this.sousTitre, this.icone, this.fourni);
+}
 
-  Future<void> _mettreAJour(BuildContext context) async {
-    final image = await ImagePicker()
-        .pickImage(source: ImageSource.gallery, imageQuality: 80);
-    if (image == null || !context.mounted) return;
-    // TODO : envoyer vers Firebase Storage ; le document repasse alors en
-    // "en attente" jusqu'à validation par l'équipe (jamais "validé" côté app).
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-          content: Text('${document.titre} envoyé. Il sera vérifié sous peu.')),
+(Color, String, IconData) _config(String statut, bool fourni) {
+  if (!fourni)
+    return (AppColors.danger, 'Manquant', Icons.error_outline_rounded);
+  switch (statut) {
+    case 'valide':
+      return (AppColors.success, 'Validé', Icons.check_circle_rounded);
+    case 'refuse':
+      return (AppColors.danger, 'Refusé', Icons.cancel_rounded);
+    case 'suspendu':
+      return (AppColors.danger, 'Suspendu', Icons.block_rounded);
+    default:
+      return (
+        AppColors.statutEnAttente,
+        'En attente',
+        Icons.hourglass_top_rounded
+      );
+  }
+}
+
+class _BandeauStatut extends StatelessWidget {
+  final String statut;
+  const _BandeauStatut({required this.statut});
+
+  @override
+  Widget build(BuildContext context) {
+    final (couleur, libelle, icone) = _config(statut, true);
+    final texte = switch (statut) {
+      'valide' => 'Ton dossier est validé. Tu peux recevoir des missions.',
+      'refuse' =>
+        'Ton dossier a été refusé. Contacte le support pour savoir pourquoi.',
+      'suspendu' => 'Ton compte est suspendu. Contacte le support.',
+      _ => 'Ton dossier est en cours de vérification par l\'équipe Livo.',
+    };
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: couleur.withValues(alpha: 0.1),
+        borderRadius: BorderRadius.circular(16),
+      ),
+      child: Row(
+        children: [
+          Icon(icone, color: couleur),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('Dossier : $libelle',
+                    style:
+                        TextStyle(fontWeight: FontWeight.w700, color: couleur)),
+                const SizedBox(height: 2),
+                Text(texte, style: Theme.of(context).textTheme.bodySmall),
+              ],
+            ),
+          ),
+        ],
+      ),
     );
   }
+}
 
-  (Color, String, IconData) get _config {
-    switch (document.statut) {
-      case _StatutDocument.valide:
-        return (AppColors.success, 'Validé', Icons.check_circle_rounded);
-      case _StatutDocument.enAttente:
-        return (
-          AppColors.statutEnAttente,
-          'En attente',
-          Icons.hourglass_top_rounded
-        );
-      case _StatutDocument.refuse:
-        return (AppColors.danger, 'Refusé', Icons.cancel_rounded);
-    }
+class _CarteDocument extends StatelessWidget {
+  final _Doc doc;
+  final String statut;
+  const _CarteDocument({required this.doc, required this.statut});
+
+  void _mettreAJour(BuildContext context) {
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Envoi de documents'),
+        content: const Text(
+            'L\'envoi de documents depuis l\'application arrive bientôt. '
+            'En attendant, contacte le support : l\'équipe Livo vérifiera ta pièce avec toi.'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx), child: const Text('Fermer')),
+          TextButton(
+            onPressed: () {
+              Navigator.pop(ctx);
+              context.push('/profil/aide');
+            },
+            child: const Text('Contacter le support'),
+          ),
+        ],
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
-    final (couleur, libelle, icone) = _config;
+    final (couleur, libelle, icone) = _config(statut, doc.fourni);
 
     return Container(
       padding: const EdgeInsets.all(16),
@@ -124,17 +203,17 @@ class _CarteDocument extends StatelessWidget {
                   color: AppColors.primary.withValues(alpha: 0.1),
                   borderRadius: BorderRadius.circular(12),
                 ),
-                child: Icon(document.icone, color: AppColors.primary, size: 22),
+                child: Icon(doc.icone, color: AppColors.primary, size: 22),
               ),
               const SizedBox(width: 14),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(document.titre,
+                    Text(doc.titre,
                         style: const TextStyle(fontWeight: FontWeight.w600)),
                     const SizedBox(height: 2),
-                    Text(document.sousTitre,
+                    Text(doc.sousTitre,
                         style: Theme.of(context).textTheme.bodySmall),
                   ],
                 ),
@@ -167,6 +246,7 @@ class _CarteDocument extends StatelessWidget {
               const Spacer(),
               TextButton.icon(
                 onPressed: () => _mettreAJour(context),
+                style: TextButton.styleFrom(minimumSize: const Size(0, 40)),
                 icon: const Icon(Icons.upload_outlined, size: 16),
                 label: const Text('Mettre à jour'),
               ),

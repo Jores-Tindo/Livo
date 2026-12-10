@@ -1,62 +1,113 @@
+import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import '../../../core/theme/app_colors.dart';
+import '../../../data/providers.dart';
+import '../../../core/utils/formatage.dart';
+import 'package:mobile_scanner/mobile_scanner.dart';
 
-/// Code de remise de démonstration. En production, ce code est généré par
-/// le serveur pour CHAQUE mission, transmis au destinataire (QR dans son
-/// app, ou SMS s'il n'a pas de compte) et vérifié côté serveur.
-const codeRemiseDemo = '4827';
-
-/// Le livreur confirme la remise du colis au destinataire, soit en
-/// scannant son QR code, soit en saisissant le code à 4 chiffres que le
-/// destinataire lui donne. Retourne `true` via `context.pop(true)` si la
-/// remise est validée.
-///
-/// TODO une fois Firebase branché :
-///  - ajouter le package `mobile_scanner` (+ permission CAMERA) pour le
-///    vrai scan du QR code ;
-///  - vérifier le code via une Cloud Function (jamais côté app), qui
-///    marque la mission "livree" et déclenche le versement au livreur
-///    après prélèvement de la commission ;
-///  - limiter le nombre d'essais pour éviter de deviner le code.
-class ConfirmationLivraisonScreen extends StatefulWidget {
-  const ConfirmationLivraisonScreen({super.key});
+/// Le livreur saisit le code à 6 chiffres donné par le destinataire.
+/// La vérification est faite par les règles Firestore (le livreur ne peut
+/// pas lire le vrai code). Retourne true via context.pop(true) si la
+/// mission est passée à « livrée ».
+class ConfirmationLivraisonScreen extends ConsumerStatefulWidget {
+  final String missionId;
+  const ConfirmationLivraisonScreen({super.key, required this.missionId});
 
   @override
-  State<ConfirmationLivraisonScreen> createState() =>
+  ConsumerState<ConfirmationLivraisonScreen> createState() =>
       _ConfirmationLivraisonScreenState();
 }
 
 class _ConfirmationLivraisonScreenState
-    extends State<ConfirmationLivraisonScreen> {
+    extends ConsumerState<ConfirmationLivraisonScreen> {
+  static const _longueur = 6;
   static const _essaisMax = 5;
 
   final _codeController = TextEditingController();
   final _focus = FocusNode();
-  bool _modeScan = true;
+  bool _modeScan = false;
   bool _verification = false;
   bool _erreur = false;
   int _essais = 0;
+  bool _encaisse = false;
+  MobileScannerController? _scanner;
+  bool _scanTraite = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _focus.requestFocus());
+  }
 
   @override
   void dispose() {
     _codeController.dispose();
     _focus.dispose();
+    _scanner?.dispose();
     super.dispose();
   }
 
-  Future<void> _verifierCode() async {
-    if (_codeController.text.length < 4 || _verification) return;
+  void _message(String texte) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(texte), backgroundColor: AppColors.danger),
+    );
+  }
 
+  /// Arrête la caméra une fois l'écran de scan retiré.
+  void _arreterScan() {
+    final s = _scanner;
+    _scanner = null;
+    WidgetsBinding.instance.addPostFrameCallback((_) => s?.dispose());
+  }
+
+  /// QR attendu : livo:remise:<missionId>:<code à 6 chiffres>
+  void _surScan(BarcodeCapture capture) {
+    if (_scanTraite || _verification) return;
+    final valeur =
+        capture.barcodes.isEmpty ? null : capture.barcodes.first.rawValue;
+    if (valeur == null) return;
+
+    final parties = valeur.trim().split(':');
+    if (parties.length != 4 ||
+        parties[0] != 'livo' ||
+        parties[1] != 'remise' ||
+        !RegExp(r'^\d{6}$').hasMatch(parties[3])) {
+      _message('Ce QR code n\'est pas un code de remise Livo.');
+      return;
+    }
+    if (parties[2] != widget.missionId) {
+      _message('Ce QR code correspond à une autre livraison.');
+      return;
+    }
+
+    _scanTraite = true;
+    HapticFeedback.mediumImpact();
+    setState(() {
+      _modeScan = false;
+      _codeController.text = parties[3];
+    });
+    _arreterScan();
+    _verifierCode().whenComplete(() => _scanTraite = false);
+  }
+
+  Future<void> _verifierCode() async {
+    final code = _codeController.text;
+    if (code.length < _longueur || _verification) return;
     if (_essais >= _essaisMax) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content:
-              Text('Trop d\'essais. Demande au client de te renvoyer le code.'),
-          backgroundColor: AppColors.danger,
-        ),
-      );
+      _message('Trop d\'essais. Demande au client de vérifier le code.');
+      return;
+    }
+
+    // Si le destinataire paie, le livreur doit confirmer l'encaissement.
+    final mission = ref
+        .read(missionProvider(widget.missionId))
+        .maybeWhen(data: (m) => m, orElse: () => null);
+    final doitEncaisser = mission?.payeParDestinataire ?? false;
+    if (doitEncaisser && !_encaisse) {
+      _message('Coche d\'abord « J\'ai encaissé » avant de valider.');
       return;
     }
 
@@ -64,19 +115,29 @@ class _ConfirmationLivraisonScreenState
       _verification = true;
       _erreur = false;
     });
-    await Future.delayed(const Duration(milliseconds: 700));
-    if (!mounted) return;
-
-    if (_codeController.text == codeRemiseDemo) {
-      context.pop(true);
-    } else {
-      HapticFeedback.heavyImpact();
-      setState(() {
-        _verification = false;
-        _erreur = true;
-        _essais++;
-        _codeController.clear();
-      });
+    try {
+      await ref
+          .read(missionRepositoryProvider)
+          .livrerAvecCode(widget.missionId, code, encaisse: doitEncaisser);
+      if (mounted) context.pop(true);
+    } on FirebaseException catch (e) {
+      if (!mounted) return;
+      if (e.code == 'permission-denied') {
+        HapticFeedback.heavyImpact();
+        setState(() {
+          _verification = false;
+          _erreur = true;
+          _essais++;
+          _codeController.clear();
+        });
+      } else {
+        setState(() => _verification = false);
+        _message('Vérification impossible. Vérifie ta connexion.');
+      }
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _verification = false);
+      _message('Vérification impossible. Réessaie.');
     }
   }
 
@@ -95,7 +156,6 @@ class _ConfirmationLivraisonScreenState
           padding: const EdgeInsets.fromLTRB(24, 8, 24, 24),
           child: Column(
             children: [
-              // --- Bascule scan / code ---
               Container(
                 padding: const EdgeInsets.all(4),
                 decoration: BoxDecoration(
@@ -107,28 +167,28 @@ class _ConfirmationLivraisonScreenState
                   children: [
                     Expanded(
                       child: _OngletMode(
+                        label: 'Saisir le code',
+                        icone: Icons.pin_outlined,
+                        actif: !_modeScan,
+                        onTap: () {
+                          setState(() => _modeScan = false);
+                          _arreterScan();
+                          _focus.requestFocus();
+                        },
+                      ),
+                    ),
+                    Expanded(
+                      child: _OngletMode(
                         label: 'Scanner le QR',
                         icone: Icons.qr_code_scanner_rounded,
                         actif: _modeScan,
                         onTap: () => setState(() => _modeScan = true),
                       ),
                     ),
-                    Expanded(
-                      child: _OngletMode(
-                        label: 'Saisir le code',
-                        icone: Icons.pin_outlined,
-                        actif: !_modeScan,
-                        onTap: () {
-                          setState(() => _modeScan = false);
-                          _focus.requestFocus();
-                        },
-                      ),
-                    ),
                   ],
                 ),
               ),
               const SizedBox(height: 24),
-
               Expanded(
                   child: _modeScan ? _construireScan() : _construireCode()),
             ],
@@ -139,35 +199,24 @@ class _ConfirmationLivraisonScreenState
   }
 
   Widget _construireScan() {
+    _scanner ??= MobileScannerController(
+      detectionSpeed: DetectionSpeed.noDuplicates,
+      formats: const [BarcodeFormat.qrCode],
+    );
     return Column(
       children: [
         Expanded(
-          child: Container(
-            width: double.infinity,
-            decoration: BoxDecoration(
-              color: AppColors.primaryDark,
-              borderRadius: BorderRadius.circular(24),
-            ),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(24),
             child: Stack(
-              alignment: Alignment.center,
+              fit: StackFit.expand,
               children: [
-                // Viseur
-                SizedBox(
-                  width: 220,
-                  height: 220,
-                  child: CustomPaint(painter: _PeintreViseur()),
-                ),
-                const Icon(Icons.qr_code_2_rounded,
-                    size: 90, color: Colors.white24),
-                Positioned(
-                  bottom: 24,
-                  left: 24,
-                  right: 24,
-                  child: Text(
-                    'Place le QR code du destinataire dans le cadre',
-                    textAlign: TextAlign.center,
-                    style:
-                        TextStyle(color: Colors.white.withValues(alpha: 0.85)),
+                MobileScanner(controller: _scanner!, onDetect: _surScan),
+                Center(
+                  child: SizedBox(
+                    width: 220,
+                    height: 220,
+                    child: CustomPaint(painter: _PeintreViseur()),
                   ),
                 ),
               ],
@@ -183,12 +232,12 @@ class _ConfirmationLivraisonScreenState
           ),
           child: Row(
             children: [
-              const Icon(Icons.info_outline_rounded,
+              const Icon(Icons.qr_code_scanner_rounded,
                   color: AppColors.info, size: 20),
               const SizedBox(width: 10),
               Expanded(
                 child: Text(
-                  'Le scan par caméra sera actif bientôt. En attendant, utilise « Saisir le code ».',
+                  'Scanne le QR code affiché par le destinataire (app Livo ou lien de suivi).',
                   style: Theme.of(context).textTheme.bodySmall,
                 ),
               ),
@@ -203,14 +252,18 @@ class _ConfirmationLivraisonScreenState
     return SingleChildScrollView(
       child: Column(
         children: [
+          _BandeauEncaissement(
+            missionId: widget.missionId,
+            encaisse: _encaisse,
+            onChanged: (v) => setState(() => _encaisse = v),
+          ),
+          const SizedBox(height: 20),
           Text(
-            'Demande au destinataire le code à 4 chiffres affiché dans son application',
+            'Demande au destinataire le code à 6 chiffres reçu de l\'expéditeur',
             textAlign: TextAlign.center,
             style: Theme.of(context).textTheme.bodyLarge,
           ),
           const SizedBox(height: 28),
-
-          // Cases visibles + champ réel invisible
           Stack(
             alignment: Alignment.center,
             children: [
@@ -219,33 +272,35 @@ class _ConfirmationLivraisonScreenState
                 child: AnimatedBuilder(
                   animation: _codeController,
                   builder: (context, _) {
+                    final texte = _codeController.text;
                     return Row(
                       mainAxisAlignment: MainAxisAlignment.center,
-                      children: List.generate(4, (i) {
-                        final texte = _codeController.text;
+                      children: List.generate(_longueur, (i) {
                         final rempli = i < texte.length;
                         final actif = i == texte.length;
-                        return Container(
-                          width: 62,
-                          height: 70,
-                          margin: const EdgeInsets.symmetric(horizontal: 6),
-                          alignment: Alignment.center,
-                          decoration: BoxDecoration(
-                            color: AppColors.surface,
-                            borderRadius: BorderRadius.circular(16),
-                            border: Border.all(
-                              color: _erreur
-                                  ? AppColors.danger
-                                  : actif
-                                      ? AppColors.primary
-                                      : AppColors.border,
-                              width: actif || _erreur ? 2 : 1,
+                        return Flexible(
+                          child: Container(
+                            constraints: const BoxConstraints(
+                                maxWidth: 52, minHeight: 62),
+                            margin: const EdgeInsets.symmetric(horizontal: 4),
+                            alignment: Alignment.center,
+                            decoration: BoxDecoration(
+                              color: AppColors.surface,
+                              borderRadius: BorderRadius.circular(14),
+                              border: Border.all(
+                                color: _erreur
+                                    ? AppColors.danger
+                                    : actif
+                                        ? AppColors.primary
+                                        : AppColors.border,
+                                width: actif || _erreur ? 2 : 1,
+                              ),
                             ),
-                          ),
-                          child: Text(
-                            rempli ? texte[i] : '',
-                            style: const TextStyle(
-                                fontSize: 28, fontWeight: FontWeight.w700),
+                            child: Text(
+                              rempli ? texte[i] : '',
+                              style: const TextStyle(
+                                  fontSize: 26, fontWeight: FontWeight.w700),
+                            ),
                           ),
                         );
                       }),
@@ -262,35 +317,34 @@ class _ConfirmationLivraisonScreenState
                     controller: _codeController,
                     focusNode: _focus,
                     keyboardType: TextInputType.number,
-                    maxLength: 4,
+                    maxLength: _longueur,
                     inputFormatters: [FilteringTextInputFormatter.digitsOnly],
                     onChanged: (valeur) {
                       setState(() => _erreur = false);
-                      if (valeur.length == 4) _verifierCode();
+                      if (valeur.length == _longueur) _verifierCode();
                     },
                   ),
                 ),
               ),
             ],
           ),
-
           if (_erreur) ...[
             const SizedBox(height: 16),
             Text(
-              'Code incorrect (${_essaisMax - _essais} essais restants)',
+              'Code incorrect (${_essaisMax - _essais} essai${_essaisMax - _essais > 1 ? 's' : ''} restant${_essaisMax - _essais > 1 ? 's' : ''})',
               style: const TextStyle(
                   color: AppColors.danger, fontWeight: FontWeight.w600),
             ),
           ],
-
           const SizedBox(height: 32),
           SizedBox(
             width: double.infinity,
             height: 56,
             child: ElevatedButton(
-              onPressed: (_codeController.text.length < 4 || _verification)
-                  ? null
-                  : _verifierCode,
+              onPressed:
+                  (_codeController.text.length < _longueur || _verification)
+                      ? null
+                      : _verifierCode,
               child: _verification
                   ? const SizedBox(
                       width: 22,
@@ -355,7 +409,6 @@ class _OngletMode extends StatelessWidget {
   }
 }
 
-/// Quatre coins façon viseur de scanner.
 class _PeintreViseur extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
@@ -367,7 +420,6 @@ class _PeintreViseur extends CustomPainter {
     const l = 36.0;
     final w = size.width;
     final h = size.height;
-
     canvas.drawLine(const Offset(0, l), const Offset(0, 0), pinceau);
     canvas.drawLine(const Offset(0, 0), const Offset(l, 0), pinceau);
     canvas.drawLine(Offset(w - l, 0), Offset(w, 0), pinceau);
@@ -380,4 +432,74 @@ class _PeintreViseur extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
+}
+
+/// Indique au livreur s'il doit encaisser la course auprès du destinataire.
+/// Montant de la course, toujours visible par le livreur :
+/// - destinataire payeur : case « J'ai encaissé » obligatoire ;
+/// - expéditeur payeur : rien à encaisser, le client paie dans l'app.
+class _BandeauEncaissement extends ConsumerWidget {
+  final String missionId;
+  final bool encaisse;
+  final ValueChanged<bool> onChanged;
+
+  const _BandeauEncaissement({
+    required this.missionId,
+    required this.encaisse,
+    required this.onChanged,
+  });
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final m = ref
+        .watch(missionProvider(missionId))
+        .maybeWhen(data: (m) => m, orElse: () => null);
+    if (m == null) return const SizedBox.shrink();
+
+    final aEncaisser = m.payeParDestinataire;
+    final couleur = aEncaisser ? AppColors.accent : AppColors.success;
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.fromLTRB(14, 14, 14, 6),
+      decoration: BoxDecoration(
+        color: couleur.withValues(alpha: 0.1),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: couleur.withValues(alpha: 0.4)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.payments_rounded, color: couleur),
+              const SizedBox(width: 10),
+              Text('Montant de la course : ${fcfa(m.montant)}',
+                  style: const TextStyle(fontWeight: FontWeight.w700)),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(
+            aEncaisser
+                ? 'Le destinataire te paie maintenant, en espèces.'
+                : 'Payé par l\'expéditeur dans l\'app après la remise. N\'encaisse rien.',
+            style: const TextStyle(fontSize: 13),
+          ),
+          if (aEncaisser)
+            CheckboxListTile(
+              contentPadding: EdgeInsets.zero,
+              dense: true,
+              value: encaisse,
+              activeColor: AppColors.primary,
+              controlAffinity: ListTileControlAffinity.leading,
+              onChanged: (v) => onChanged(v ?? false),
+              title: Text('J\'ai encaissé ${fcfa(m.montant)}',
+                  style: const TextStyle(fontWeight: FontWeight.w600)),
+            )
+          else
+            const SizedBox(height: 8),
+        ],
+      ),
+    );
+  }
 }

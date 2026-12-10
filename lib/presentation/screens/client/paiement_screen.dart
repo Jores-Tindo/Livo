@@ -1,59 +1,103 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import '../../../core/theme/app_colors.dart';
+import '../../../core/utils/formatage.dart';
+import '../../../data/providers.dart';
+import '../../../domain/entities/tarifs.dart';
 
 enum _MoyenPaiement { mtn, moov, qr }
 
 enum _EtatPaiement { choix, traitement, succes }
 
-String _formaterMontant(int montant) {
-  final texte = montant.toString();
-  final tampon = StringBuffer();
-  for (var i = 0; i < texte.length; i++) {
-    if (i > 0 && (texte.length - i) % 3 == 0) tampon.write(' ');
-    tampon.write(texte[i]);
-  }
-  return '$tampon F';
-}
-
-/// Paiement de la course par le client : récapitulatif, choix du moyen
-/// (MTN, Moov, QR code) puis confirmation. Le paiement est simulé.
+/// Paiement de la course : récapitulatif réel de la mission, paiement
+/// SIMULÉ (plan Spark). Les frais de service viennent des réglages admin.
 ///
-/// IMPORTANT une fois Firebase branché : le paiement ne doit JAMAIS être
-/// validé côté client. Le flux correct est :
-///  1. le client lance le paiement via l'API de l'opérateur / agrégateur ;
-///  2. le webhook de confirmation arrive sur une Cloud Function ;
-///  3. cette fonction prélève la commission de la plateforme, crédite le
-///     portefeuille du livreur et marque la mission comme payée.
-/// L'écran se contente d'écouter le statut de paiement de la mission.
-class PaiementScreen extends StatefulWidget {
-  final String nomLivreur;
-  final int montant;
-
-  const PaiementScreen(
-      {super.key, required this.nomLivreur, required this.montant});
+/// IMPORTANT : le vrai paiement ne sera jamais validé par l'app. Flux prévu :
+/// agrégateur (FedaPay/KKiaPay) -> webhook -> Cloud Function qui prélève la
+/// commission, crédite le livreur et marque la mission comme payée.
+class PaiementScreen extends ConsumerStatefulWidget {
+  final String missionId;
+  const PaiementScreen({super.key, required this.missionId});
 
   @override
-  State<PaiementScreen> createState() => _PaiementScreenState();
+  ConsumerState<PaiementScreen> createState() => _PaiementScreenState();
 }
 
-class _PaiementScreenState extends State<PaiementScreen> {
-  static const _fraisService = 100;
-
+class _PaiementScreenState extends ConsumerState<PaiementScreen> {
   _MoyenPaiement _moyen = _MoyenPaiement.mtn;
   _EtatPaiement _etat = _EtatPaiement.choix;
 
-  int get _total => widget.montant + _fraisService;
-
   Future<void> _payer() async {
     setState(() => _etat = _EtatPaiement.traitement);
-    await Future.delayed(const Duration(milliseconds: 1800));
-    if (!mounted) return;
-    setState(() => _etat = _EtatPaiement.succes);
+    try {
+      // Phase de test : simulation, puis la mission est marquée payée.
+      await Future.delayed(const Duration(milliseconds: 1800));
+      await ref.read(missionRepositoryProvider).marquerPaye(widget.missionId);
+      if (!mounted) return;
+      setState(() => _etat = _EtatPaiement.succes);
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _etat = _EtatPaiement.choix);
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('Paiement non enregistré. Vérifie ta connexion.'),
+          backgroundColor: AppColors.danger));
+    }
   }
 
   @override
   Widget build(BuildContext context) {
+    final mission = ref
+        .watch(missionProvider(widget.missionId))
+        .maybeWhen(data: (m) => m, orElse: () => null);
+    final nomLivreur = mission == null
+        ? 'ton livreur'
+        : ref
+                .watch(ficheLivreurParIdProvider(mission.livreurId))
+                .maybeWhen(data: (f) => f?.nom, orElse: () => null) ??
+            'ton livreur';
+    final telephone = ref
+        .watch(profilUtilisateurProvider)
+        .maybeWhen(data: (p) => p?.telephone ?? '', orElse: () => '');
+    final montant = mission?.montant ?? 0;
+    final fraisService = ref.watch(tarifsProvider).maybeWhen(
+        data: (t) => t.fraisService, orElse: () => Tarifs.defaut.fraisService);
+    final total = montant + fraisService;
+    // Sécurité : si le destinataire paie, le client n'a rien à régler.
+    if (mission != null && mission.payeParDestinataire) {
+      return Scaffold(
+        backgroundColor: AppColors.background,
+        body: SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.all(28),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                const Icon(Icons.payments_outlined,
+                    size: 64, color: AppColors.primary),
+                const SizedBox(height: 16),
+                Text('Le destinataire règle cette course',
+                    style: Theme.of(context).textTheme.titleLarge,
+                    textAlign: TextAlign.center),
+                const SizedBox(height: 8),
+                Text('Il paie ${fcfa(montant)} au livreur à la réception.',
+                    textAlign: TextAlign.center),
+                const SizedBox(height: 28),
+                SizedBox(
+                  width: double.infinity,
+                  height: 54,
+                  child: ElevatedButton(
+                    onPressed: () => context.go('/client/accueil'),
+                    child: const Text('Retour à l\'accueil'),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
     return Scaffold(
       backgroundColor: AppColors.background,
       appBar: _etat == _EtatPaiement.succes
@@ -66,18 +110,24 @@ class _PaiementScreenState extends State<PaiementScreen> {
               automaticallyImplyLeading: false,
             ),
       body: SafeArea(
-        child: AnimatedSwitcher(
-          duration: const Duration(milliseconds: 300),
-          child: _etat == _EtatPaiement.succes
-              ? _construireSucces()
-              : _construireChoix(),
-        ),
+        child: mission == null
+            ? const Center(child: CircularProgressIndicator())
+            : AnimatedSwitcher(
+                duration: const Duration(milliseconds: 300),
+                child: _etat == _EtatPaiement.succes
+                    ? _construireSucces(nomLivreur, total, mission.clientNote)
+                    : _construireChoix(
+                        nomLivreur, montant, fraisService, total, telephone),
+              ),
       ),
     );
   }
 
-  Widget _construireChoix() {
+  Widget _construireChoix(String nomLivreur, int montant, int fraisService,
+      int total, String telephone) {
     final enCours = _etat == _EtatPaiement.traitement;
+    final numero =
+        telephone.isEmpty ? 'Ton numéro' : telephoneLisible(telephone);
 
     return Column(
       key: const ValueKey('choix'),
@@ -86,7 +136,6 @@ class _PaiementScreenState extends State<PaiementScreen> {
           child: ListView(
             padding: const EdgeInsets.fromLTRB(24, 8, 24, 16),
             children: [
-              // --- Récapitulatif ---
               Container(
                 padding: const EdgeInsets.all(20),
                 decoration: BoxDecoration(
@@ -103,13 +152,11 @@ class _PaiementScreenState extends State<PaiementScreen> {
                         style: TextStyle(
                             color: Colors.white.withValues(alpha: 0.85))),
                     const SizedBox(height: 4),
-                    Text(
-                      _formaterMontant(_total),
-                      style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 34,
-                          fontWeight: FontWeight.w800),
-                    ),
+                    Text(fcfa(total),
+                        style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 34,
+                            fontWeight: FontWeight.w800)),
                     const SizedBox(height: 16),
                     Container(
                       padding: const EdgeInsets.symmetric(
@@ -121,29 +168,27 @@ class _PaiementScreenState extends State<PaiementScreen> {
                       child: Column(
                         children: [
                           _LigneRecap(
-                              label: 'Course (${widget.nomLivreur})',
-                              valeur: _formaterMontant(widget.montant)),
+                              label: 'Course ($nomLivreur)',
+                              valeur: fcfa(montant)),
                           const SizedBox(height: 6),
                           _LigneRecap(
                               label: 'Frais de service',
-                              valeur: _formaterMontant(_fraisService)),
+                              valeur: fcfa(fraisService)),
                         ],
                       ),
                     ),
                   ],
                 ),
               ),
-
               const SizedBox(height: 28),
               Text('Moyen de paiement',
                   style: Theme.of(context).textTheme.titleLarge),
               const SizedBox(height: 12),
-
               _CarteMoyen(
                 icone: Icons.phone_android_rounded,
                 couleur: const Color(0xFFEF9F27),
                 titre: 'MTN Mobile Money',
-                sousTitre: '01 97 00 00 00',
+                sousTitre: numero,
                 selectionne: _moyen == _MoyenPaiement.mtn,
                 onTap: enCours
                     ? null
@@ -154,7 +199,7 @@ class _PaiementScreenState extends State<PaiementScreen> {
                 icone: Icons.phone_android_rounded,
                 couleur: AppColors.info,
                 titre: 'Moov Money',
-                sousTitre: '01 95 11 22 33',
+                sousTitre: numero,
                 selectionne: _moyen == _MoyenPaiement.moov,
                 onTap: enCours
                     ? null
@@ -171,7 +216,6 @@ class _PaiementScreenState extends State<PaiementScreen> {
                     ? null
                     : () => setState(() => _moyen = _MoyenPaiement.qr),
               ),
-
               if (_moyen == _MoyenPaiement.qr) ...[
                 const SizedBox(height: 16),
                 Center(
@@ -184,27 +228,31 @@ class _PaiementScreenState extends State<PaiementScreen> {
                       borderRadius: BorderRadius.circular(18),
                       border: Border.all(color: AppColors.border),
                     ),
-                    // TODO : remplacer par un vrai QR (package qr_flutter)
-                    // généré à partir de la référence de paiement de la mission.
                     child: const Icon(Icons.qr_code_2_rounded,
                         size: 150, color: AppColors.textPrimary),
                   ),
                 ),
               ],
-
               const SizedBox(height: 20),
-              Row(
-                children: [
-                  const Icon(Icons.lock_outline_rounded,
-                      size: 16, color: AppColors.textSecondary),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      'Paiement sécurisé. Le livreur est payé après confirmation.',
-                      style: Theme.of(context).textTheme.bodySmall,
+              Container(
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  color: AppColors.info.withValues(alpha: 0.08),
+                  borderRadius: BorderRadius.circular(14),
+                ),
+                child: Row(
+                  children: [
+                    const Icon(Icons.info_outline_rounded,
+                        size: 18, color: AppColors.info),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'Phase de test : aucun argent n\'est débité. Le paiement Mobile Money réel arrive bientôt.',
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ],
           ),
@@ -221,9 +269,8 @@ class _PaiementScreenState extends State<PaiementScreen> {
                       width: 22,
                       height: 22,
                       child: CircularProgressIndicator(
-                          strokeWidth: 2, color: Colors.white),
-                    )
-                  : Text('Payer ${_formaterMontant(_total)}'),
+                          strokeWidth: 2, color: Colors.white))
+                  : Text('Payer ${fcfa(total)}'),
             ),
           ),
         ),
@@ -231,7 +278,7 @@ class _PaiementScreenState extends State<PaiementScreen> {
     );
   }
 
-  Widget _construireSucces() {
+  Widget _construireSucces(String nomLivreur, int total, bool peutNoter) {
     return Padding(
       key: const ValueKey('succes'),
       padding: const EdgeInsets.symmetric(horizontal: 28),
@@ -242,8 +289,8 @@ class _PaiementScreenState extends State<PaiementScreen> {
             tween: Tween(begin: 0, end: 1),
             duration: const Duration(milliseconds: 600),
             curve: Curves.elasticOut,
-            builder: (context, valeur, enfant) =>
-                Transform.scale(scale: valeur, child: enfant),
+            builder: (context, v, enfant) =>
+                Transform.scale(scale: v, child: enfant),
             child: Container(
               width: 120,
               height: 120,
@@ -259,26 +306,37 @@ class _PaiementScreenState extends State<PaiementScreen> {
               style: Theme.of(context).textTheme.headlineLarge,
               textAlign: TextAlign.center),
           const SizedBox(height: 10),
-          Text(
-            '${_formaterMontant(_total)} payés. Merci d\'avoir utilisé Livo !',
-            style: Theme.of(context).textTheme.bodyLarge,
-            textAlign: TextAlign.center,
-          ),
+          Text('${fcfa(total)} (test). Merci d\'avoir utilisé Livo.',
+              style: Theme.of(context).textTheme.bodyLarge,
+              textAlign: TextAlign.center),
+          if (!peutNoter) ...[
+            const SizedBox(height: 10),
+            Text(
+              'Le destinataire pourra noter $nomLivreur depuis son lien de suivi.',
+              style: Theme.of(context).textTheme.bodyMedium,
+              textAlign: TextAlign.center,
+            ),
+          ],
           const SizedBox(height: 40),
           SizedBox(
             width: double.infinity,
             height: 54,
             child: ElevatedButton(
-              onPressed: () => context.pushReplacement('/client/notation',
-                  extra: widget.nomLivreur),
-              child: Text('Noter ${widget.nomLivreur}'),
+              onPressed: peutNoter
+                  ? () => context.pushReplacement('/client/notation',
+                      extra: widget.missionId)
+                  : () => context.go('/client/accueil'),
+              child:
+                  Text(peutNoter ? 'Noter $nomLivreur' : 'Retour à l\'accueil'),
             ),
           ),
-          const SizedBox(height: 8),
-          TextButton(
-            onPressed: () => context.go('/client/accueil'),
-            child: const Text('Plus tard'),
-          ),
+          if (peutNoter) ...[
+            const SizedBox(height: 8),
+            TextButton(
+              onPressed: () => context.go('/client/accueil'),
+              child: const Text('Plus tard'),
+            ),
+          ],
         ],
       ),
     );
@@ -296,6 +354,7 @@ class _LigneRecap extends StatelessWidget {
       children: [
         Expanded(
             child: Text(label,
+                overflow: TextOverflow.ellipsis,
                 style: TextStyle(
                     color: Colors.white.withValues(alpha: 0.85),
                     fontSize: 13))),

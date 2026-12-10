@@ -1,20 +1,23 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/scheduler.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import '../../../core/theme/app_colors.dart';
+import '../../../data/providers.dart';
+import '../../../data/repositories/auth_repository.dart';
 
 /// Premier écran du parcours d'inscription. Header dégradé avec le logo
 /// Livo, formulaire présenté dans une carte flottante par-dessus — le
 /// style visuel qu'on retrouve sur la plupart des apps de livraison/VTC
 /// (Uber, Bolt, Yango) : rassurant, moderne, pas générique.
-class RegisterScreen extends StatefulWidget {
+class RegisterScreen extends ConsumerStatefulWidget {
   const RegisterScreen({super.key});
 
   @override
-  State<RegisterScreen> createState() => _RegisterScreenState();
+  ConsumerState<RegisterScreen> createState() => _RegisterScreenState();
 }
 
-class _RegisterScreenState extends State<RegisterScreen> {
+class _RegisterScreenState extends ConsumerState<RegisterScreen> {
   final _formKey = GlobalKey<FormState>();
 
   final _nomController = TextEditingController();
@@ -35,36 +38,43 @@ class _RegisterScreenState extends State<RegisterScreen> {
     super.dispose();
   }
 
-  void _valider() {
+  Future<void> _valider() async {
     if (!_conditionsAcceptees) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text(
-              "Vous devez accepter les conditions d'utilisation et la politique de confidentialité pour continuer."),
-          backgroundColor: Colors.red,
-          duration: Duration(seconds: 3),
-        ),
-      );
+      _afficherErreur(
+          "Vous devez accepter les conditions d'utilisation et la politique de confidentialité pour continuer.");
       return;
     }
+    if (!(_formKey.currentState?.validate() ?? false)) return;
 
-    if (_formKey.currentState?.validate() ?? false) {
-      setState(() => _chargement = true);
-
-      // TODO : une fois Firebase branché, remplacer par un vrai appel
-      // à AuthController/AuthRepository (Firebase Auth + doc users/{uid})
-
-      debugPrint(
-          'Inscription : ${_nomController.text}, ${_telephoneController.text}');
-
-      setState(() => _chargement = false);
-      if (mounted) {
-        context.push('/verification-otp', extra: {
-          'telephone': _telephoneController.text,
-          'suite': 'inscription',
-        });
-      }
+    setState(() => _chargement = true);
+    try {
+      await ref.read(authRepositoryProvider).inscrire(
+            nom: _nomController.text,
+            telephone: _telephoneController.text,
+            email: _emailController.text,
+            motDePasse: _motDePasseController.text,
+          );
+      // Le compte est créé et le routeur te redirige déjà vers le choix du
+      // profil ; ce go() assure la navigation si la redirection tarde.
+      if (mounted) context.go('/choix-profil');
+    } on ErreurAuth catch (e) {
+      _afficherErreur(e.message);
+    } catch (_) {
+      _afficherErreur('Une erreur est survenue. Réessaie.');
+    } finally {
+      if (mounted) setState(() => _chargement = false);
     }
+  }
+
+  void _afficherErreur(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(message),
+        backgroundColor: AppColors.danger,
+        duration: const Duration(seconds: 4),
+      ),
+    );
   }
 
   @override
@@ -238,12 +248,16 @@ class _RegisterScreenState extends State<RegisterScreen> {
                                     hint: 'Ex. 01 97 00 00 00',
                                     icone: Icons.phone_outlined,
                                     clavier: TextInputType.phone,
+                                    formatteurs: [
+                                      FilteringTextInputFormatter.digitsOnly,
+                                      LengthLimitingTextInputFormatter(10),
+                                    ],
                                     validator: (v) {
                                       if (v == null || v.trim().isEmpty) {
                                         return 'Le téléphone est requis';
                                       }
-                                      if (v.trim().length < 8) {
-                                        return 'Numéro invalide';
+                                      if (v.trim().length != 10) {
+                                        return 'Le numéro doit contenir 10 chiffres';
                                       }
                                       return null;
                                     },
@@ -251,13 +265,13 @@ class _RegisterScreenState extends State<RegisterScreen> {
                                   const SizedBox(height: 16),
                                   _ChampFormulaire(
                                     controller: _emailController,
-                                    label: 'Email (optionnel)',
+                                    label: 'Email',
                                     hint: 'tonemail@exemple.com',
                                     icone: Icons.mail_outline_rounded,
                                     clavier: TextInputType.emailAddress,
                                     validator: (v) {
                                       if (v == null || v.trim().isEmpty) {
-                                        return null;
+                                        return 'L\'email est requis';
                                       }
                                       final motif =
                                           RegExp(r'^[^@\s]+@[^@\s]+\.[^@\s]+$');
@@ -290,8 +304,21 @@ class _RegisterScreenState extends State<RegisterScreen> {
                                       if (v == null || v.isEmpty) {
                                         return 'Le mot de passe est requis';
                                       }
-                                      if (v.length < 6) {
-                                        return 'Minimum 6 caractères';
+                                      if (v.length < 8) {
+                                        return 'Minimum 8 caractères';
+                                      }
+                                      if (!RegExp(r'[A-Z]').hasMatch(v)) {
+                                        return 'Ajoute une majuscule';
+                                      }
+                                      if (!RegExp(r'[a-z]').hasMatch(v)) {
+                                        return 'Ajoute une minuscule';
+                                      }
+                                      if (!RegExp(r'[0-9]').hasMatch(v)) {
+                                        return 'Ajoute un chiffre';
+                                      }
+                                      if (!RegExp(r'[^A-Za-z0-9]')
+                                          .hasMatch(v)) {
+                                        return 'Ajoute un caractère spécial (ex. ! @ # \$)';
                                       }
                                       return null;
                                     },
@@ -442,6 +469,7 @@ class _ChampFormulaire extends StatelessWidget {
   final TextInputType? clavier;
   final bool masque;
   final Widget? suffixe;
+  final List<TextInputFormatter>? formatteurs;
   final String? Function(String?) validator;
 
   const _ChampFormulaire({
@@ -453,6 +481,7 @@ class _ChampFormulaire extends StatelessWidget {
     this.clavier,
     this.masque = false,
     this.suffixe,
+    this.formatteurs,
   });
 
   @override
@@ -461,6 +490,7 @@ class _ChampFormulaire extends StatelessWidget {
       controller: controller,
       keyboardType: clavier,
       obscureText: masque,
+      inputFormatters: formatteurs,
       validator: validator,
       decoration: InputDecoration(
         labelText: label,

@@ -1,53 +1,77 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/theme/app_colors.dart';
+import '../../../core/utils/formatage.dart';
+import '../../../core/widgets/etat_vide.dart';
+import '../../../data/providers.dart';
+import '../../../data/repositories/compte_repository.dart';
 
-class _Destinataire {
-  final String nom;
-  final String telephone;
-
-  const _Destinataire({required this.nom, required this.telephone});
-}
-
-final List<_Destinataire> _destinatairesMock = [
-  const _Destinataire(nom: 'Maman', telephone: '01 96 00 11 22'),
-  const _Destinataire(nom: 'Fiacre (bureau)', telephone: '01 91 22 33 44'),
-];
-
-/// Contacts favoris pour le cas "autre personne" lors de la création
-/// d'une mission (voir cahier des charges 2.5 — trois scénarios de
-/// destinataire). Accélère la saisie pour les destinataires récurrents.
-///
-/// TODO une fois Firebase branché : lire/écrire sur
-/// utilisateurs/{uid}/destinatairesFavoris, et proposer ces contacts en
-/// auto-complétion dans nouvelle_mission_screen.dart.
-class DestinatairesFavorisScreen extends StatefulWidget {
+/// Contacts favoris pour « envoyer à une autre personne »
+/// (utilisateurs/{uid}/destinatairesFavoris).
+class DestinatairesFavorisScreen extends ConsumerWidget {
   const DestinatairesFavorisScreen({super.key});
 
-  @override
-  State<DestinatairesFavorisScreen> createState() =>
-      _DestinatairesFavorisScreenState();
-}
+  void _erreur(BuildContext context) {
+    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        content: Text('Opération impossible. Vérifie ta connexion.')));
+  }
 
-class _DestinatairesFavorisScreenState
-    extends State<DestinatairesFavorisScreen> {
-  final List<_Destinataire> _destinataires = List.of(_destinatairesMock);
-
-  void _ajouterDestinataire() {
-    showModalBottomSheet(
+  Future<void> _ouvrirFeuille(BuildContext context, WidgetRef ref,
+      [DestinataireFavori? existant]) async {
+    final uid = ref.read(uidConnecteProvider);
+    if (uid == null) return;
+    final r = await showModalBottomSheet<(String, String)>(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
-      builder: (context) => _FeuilleAjoutDestinataire(
-        onAjouter: (nom, telephone) {
-          setState(() => _destinataires
-              .add(_Destinataire(nom: nom, telephone: telephone)));
-        },
+      builder: (_) => _FeuilleDestinataire(existant: existant),
+    );
+    if (r == null) return;
+    final repo = ref.read(compteRepositoryProvider);
+    try {
+      if (existant == null) {
+        await repo.ajouterDestinataire(uid, r.$1, r.$2);
+      } else {
+        await repo.modifierDestinataire(uid, existant.id, r.$1, r.$2);
+      }
+    } catch (_) {
+      if (context.mounted) _erreur(context);
+    }
+  }
+
+  Future<void> _supprimer(
+      BuildContext context, WidgetRef ref, DestinataireFavori d) async {
+    final uid = ref.read(uidConnecteProvider);
+    if (uid == null) return;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Supprimer ce destinataire ?'),
+        content: Text(d.nom),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Annuler')),
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Supprimer',
+                  style: TextStyle(color: AppColors.danger))),
+        ],
       ),
     );
+    if (ok != true) return;
+    try {
+      await ref.read(compteRepositoryProvider).supprimerDestinataire(uid, d.id);
+    } catch (_) {
+      if (context.mounted) _erreur(context);
+    }
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
+    final async = ref.watch(destinatairesFavorisProvider);
+
     return Scaffold(
       backgroundColor: AppColors.background,
       appBar: AppBar(
@@ -57,73 +81,74 @@ class _DestinatairesFavorisScreenState
         foregroundColor: AppColors.textPrimary,
       ),
       body: SafeArea(
-        child: _destinataires.isEmpty
-            ? Center(
-                child: Padding(
-                  padding: const EdgeInsets.all(32),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const Icon(Icons.people_outline_rounded,
-                          size: 48, color: AppColors.textSecondary),
-                      const SizedBox(height: 16),
-                      Text('Aucun destinataire enregistré',
-                          style: Theme.of(context).textTheme.bodyLarge),
-                    ],
-                  ),
-                ),
-              )
-            : ListView.separated(
-                padding: const EdgeInsets.fromLTRB(24, 8, 24, 100),
-                itemCount: _destinataires.length,
-                separatorBuilder: (_, __) => const SizedBox(height: 10),
-                itemBuilder: (context, index) {
-                  final destinataire = _destinataires[index];
-                  return Container(
-                    padding: const EdgeInsets.all(16),
-                    decoration: BoxDecoration(
-                      color: AppColors.surface,
+        child: async.when(
+          loading: () => const Center(child: CircularProgressIndicator()),
+          error: (_, __) => const Center(
+              child: Text('Chargement impossible. Vérifie ta connexion.')),
+          data: (liste) => liste.isEmpty
+              ? const EtatVide(
+                  icone: Icons.people_outline_rounded,
+                  titre: 'Aucun destinataire enregistré',
+                  message:
+                      'Ajoute les personnes à qui tu envoies souvent des colis.',
+                )
+              : ListView.separated(
+                  padding: const EdgeInsets.fromLTRB(24, 8, 24, 100),
+                  itemCount: liste.length,
+                  separatorBuilder: (_, __) => const SizedBox(height: 10),
+                  itemBuilder: (context, i) {
+                    final d = liste[i];
+                    return InkWell(
+                      onTap: () => _ouvrirFeuille(context, ref, d),
                       borderRadius: BorderRadius.circular(16),
-                      border: Border.all(color: AppColors.border),
-                    ),
-                    child: Row(
-                      children: [
-                        Container(
-                          width: 42,
-                          height: 42,
-                          decoration: BoxDecoration(
-                              color: AppColors.info.withValues(alpha: 0.1),
-                              borderRadius: BorderRadius.circular(21)),
-                          child: const Icon(Icons.person_rounded,
-                              color: AppColors.info, size: 22),
+                      child: Container(
+                        padding: const EdgeInsets.all(16),
+                        decoration: BoxDecoration(
+                          color: AppColors.surface,
+                          borderRadius: BorderRadius.circular(16),
+                          border: Border.all(color: AppColors.border),
                         ),
-                        const SizedBox(width: 14),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(destinataire.nom,
-                                  style: const TextStyle(
-                                      fontWeight: FontWeight.w600)),
-                              Text(destinataire.telephone,
-                                  style: Theme.of(context).textTheme.bodySmall),
-                            ],
-                          ),
+                        child: Row(
+                          children: [
+                            Container(
+                              width: 42,
+                              height: 42,
+                              decoration: BoxDecoration(
+                                  color: AppColors.info.withValues(alpha: 0.1),
+                                  shape: BoxShape.circle),
+                              child: const Icon(Icons.person_rounded,
+                                  color: AppColors.info, size: 22),
+                            ),
+                            const SizedBox(width: 14),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(d.nom,
+                                      style: const TextStyle(
+                                          fontWeight: FontWeight.w600)),
+                                  Text(telephoneLisible(d.telephone),
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .bodySmall),
+                                ],
+                              ),
+                            ),
+                            IconButton(
+                              onPressed: () => _supprimer(context, ref, d),
+                              icon: const Icon(Icons.delete_outline_rounded,
+                                  color: AppColors.danger, size: 20),
+                            ),
+                          ],
                         ),
-                        IconButton(
-                          onPressed: () =>
-                              setState(() => _destinataires.removeAt(index)),
-                          icon: const Icon(Icons.delete_outline_rounded,
-                              color: AppColors.danger, size: 20),
-                        ),
-                      ],
-                    ),
-                  );
-                },
-              ),
+                      ),
+                    );
+                  },
+                ),
+        ),
       ),
       floatingActionButton: FloatingActionButton.extended(
-        onPressed: _ajouterDestinataire,
+        onPressed: () => _ouvrirFeuille(context, ref),
         icon: const Icon(Icons.add_rounded),
         label: const Text('Ajouter'),
       ),
@@ -131,18 +156,26 @@ class _DestinatairesFavorisScreenState
   }
 }
 
-class _FeuilleAjoutDestinataire extends StatefulWidget {
-  final void Function(String nom, String telephone) onAjouter;
-  const _FeuilleAjoutDestinataire({required this.onAjouter});
+class _FeuilleDestinataire extends StatefulWidget {
+  final DestinataireFavori? existant;
+  const _FeuilleDestinataire({this.existant});
 
   @override
-  State<_FeuilleAjoutDestinataire> createState() =>
-      _FeuilleAjoutDestinataireState();
+  State<_FeuilleDestinataire> createState() => _FeuilleDestinataireState();
 }
 
-class _FeuilleAjoutDestinataireState extends State<_FeuilleAjoutDestinataire> {
-  final _nomController = TextEditingController();
-  final _telephoneController = TextEditingController();
+class _FeuilleDestinataireState extends State<_FeuilleDestinataire> {
+  late final _nom = TextEditingController(text: widget.existant?.nom ?? '');
+  late final _tel =
+      TextEditingController(text: widget.existant?.telephone ?? '');
+  final _formKey = GlobalKey<FormState>();
+
+  @override
+  void dispose() {
+    _nom.dispose();
+    _tel.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -153,38 +186,55 @@ class _FeuilleAjoutDestinataireState extends State<_FeuilleAjoutDestinataire> {
         color: AppColors.surface,
         borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
       ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Text('Nouveau destinataire',
-              style: Theme.of(context).textTheme.titleLarge),
-          const SizedBox(height: 20),
-          TextField(
-            controller: _nomController,
-            decoration: const InputDecoration(labelText: 'Nom'),
-          ),
-          const SizedBox(height: 16),
-          TextField(
-            controller: _telephoneController,
-            keyboardType: TextInputType.phone,
-            decoration: const InputDecoration(labelText: 'Téléphone'),
-          ),
-          const SizedBox(height: 24),
-          SizedBox(
-            height: 50,
-            child: ElevatedButton(
-              onPressed: () {
-                if (_nomController.text.trim().isEmpty ||
-                    _telephoneController.text.trim().isEmpty) return;
-                widget.onAjouter(_nomController.text.trim(),
-                    _telephoneController.text.trim());
-                Navigator.of(context).pop();
-              },
-              child: const Text('Ajouter'),
+      child: Form(
+        key: _formKey,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+                widget.existant == null
+                    ? 'Nouveau destinataire'
+                    : 'Modifier le destinataire',
+                style: Theme.of(context).textTheme.titleLarge),
+            const SizedBox(height: 20),
+            TextFormField(
+              controller: _nom,
+              maxLength: 60,
+              textCapitalization: TextCapitalization.words,
+              decoration:
+                  const InputDecoration(labelText: 'Nom', counterText: ''),
+              validator: (v) =>
+                  (v == null || v.trim().length < 2) ? 'Nom trop court' : null,
             ),
-          ),
-        ],
+            const SizedBox(height: 16),
+            TextFormField(
+              controller: _tel,
+              keyboardType: TextInputType.phone,
+              inputFormatters: [
+                FilteringTextInputFormatter.digitsOnly,
+                LengthLimitingTextInputFormatter(10),
+              ],
+              decoration: const InputDecoration(
+                  labelText: 'Téléphone', hintText: '01 97 00 00 00'),
+              validator: (v) => RegExp(r'^01\d{8}$').hasMatch(v ?? '')
+                  ? null
+                  : '10 chiffres commençant par 01',
+            ),
+            const SizedBox(height: 24),
+            SizedBox(
+              height: 50,
+              child: ElevatedButton(
+                onPressed: () {
+                  if (!_formKey.currentState!.validate()) return;
+                  Navigator.of(context).pop((_nom.text.trim(), _tel.text));
+                },
+                child:
+                    Text(widget.existant == null ? 'Ajouter' : 'Enregistrer'),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }

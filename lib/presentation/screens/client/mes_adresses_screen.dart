@@ -1,61 +1,85 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/widgets/etat_vide.dart';
+import '../../../data/providers.dart';
+import '../../../data/repositories/compte_repository.dart';
 
-class _Adresse {
-  final String libelle;
-  final String details;
-  final IconData icone;
-
-  const _Adresse(
-      {required this.libelle, required this.details, required this.icone});
-}
-
-final List<_Adresse> _adressesMock = [
-  const _Adresse(
-      libelle: 'Domicile',
-      details: 'Rue 234, Akpakpa, Cotonou',
-      icone: Icons.home_rounded),
-  const _Adresse(
-      libelle: 'Travail',
-      details: 'Carrefour Houeyiho, Cotonou',
-      icone: Icons.work_rounded),
-];
-
-/// Liste des adresses enregistrées par le client, pour accélérer la
-/// création de missions récurrentes.
-///
-/// TODO une fois Firebase branché : lire/écrire sur
-/// utilisateurs/{uid}/adresses, et proposer ces adresses comme
-/// suggestions rapides dans nouvelle_mission_screen.dart.
-class MesAdressesScreen extends StatefulWidget {
+/// Adresses enregistrées du client (utilisateurs/{uid}/adresses).
+class MesAdressesScreen extends ConsumerWidget {
   const MesAdressesScreen({super.key});
 
-  @override
-  State<MesAdressesScreen> createState() => _MesAdressesScreenState();
-}
+  IconData _icone(String libelle) {
+    final l = libelle.toLowerCase();
+    if (l.contains('maison') || l.contains('domicile')) {
+      return Icons.home_rounded;
+    }
+    if (l.contains('travail') || l.contains('bureau')) {
+      return Icons.work_rounded;
+    }
+    return Icons.location_on_rounded;
+  }
 
-class _MesAdressesScreenState extends State<MesAdressesScreen> {
-  final List<_Adresse> _adresses = List.of(_adressesMock);
+  void _erreur(BuildContext context) {
+    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        content: Text('Opération impossible. Vérifie ta connexion.')));
+  }
 
-  void _ajouterAdresse() {
-    showModalBottomSheet(
+  Future<void> _ouvrirFeuille(BuildContext context, WidgetRef ref,
+      [AdresseEnregistree? existante]) async {
+    final uid = ref.read(uidConnecteProvider);
+    if (uid == null) return;
+    final resultat = await showModalBottomSheet<(String, String)>(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
-      builder: (context) => _FeuilleAjoutAdresse(
-        onAjouter: (libelle, details) {
-          setState(() => _adresses.add(_Adresse(
-              libelle: libelle,
-              details: details,
-              icone: Icons.location_on_rounded)));
-        },
+      builder: (_) => _FeuilleAdresse(existante: existante),
+    );
+    if (resultat == null) return;
+    final repo = ref.read(compteRepositoryProvider);
+    try {
+      if (existante == null) {
+        await repo.ajouterAdresse(uid, resultat.$1, resultat.$2);
+      } else {
+        await repo.modifierAdresse(uid, existante.id, resultat.$1, resultat.$2);
+      }
+    } catch (_) {
+      if (context.mounted) _erreur(context);
+    }
+  }
+
+  Future<void> _supprimer(
+      BuildContext context, WidgetRef ref, AdresseEnregistree a) async {
+    final uid = ref.read(uidConnecteProvider);
+    if (uid == null) return;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Supprimer cette adresse ?'),
+        content: Text(a.libelle),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Annuler')),
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Supprimer',
+                  style: TextStyle(color: AppColors.danger))),
+        ],
       ),
     );
+    if (ok != true) return;
+    try {
+      await ref.read(compteRepositoryProvider).supprimerAdresse(uid, a.id);
+    } catch (_) {
+      if (context.mounted) _erreur(context);
+    }
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
+    final async = ref.watch(adressesProvider);
+
     return Scaffold(
       backgroundColor: AppColors.background,
       appBar: AppBar(
@@ -65,64 +89,75 @@ class _MesAdressesScreenState extends State<MesAdressesScreen> {
         foregroundColor: AppColors.textPrimary,
       ),
       body: SafeArea(
-        child: _adresses.isEmpty
-            ? const EtatVide(
-                icone: Icons.location_off_outlined,
-                titre: 'Aucune adresse enregistrée',
-                message:
-                    'Ajoute ton domicile ou ton travail pour créer une mission plus vite.',
-              )
-            : ListView.separated(
-                padding: const EdgeInsets.fromLTRB(24, 8, 24, 100),
-                itemCount: _adresses.length,
-                separatorBuilder: (_, __) => const SizedBox(height: 10),
-                itemBuilder: (context, index) {
-                  final adresse = _adresses[index];
-                  return Container(
-                    padding: const EdgeInsets.all(16),
-                    decoration: BoxDecoration(
-                      color: AppColors.surface,
+        child: async.when(
+          loading: () => const Center(child: CircularProgressIndicator()),
+          error: (_, __) => const Center(
+              child: Text('Chargement impossible. Vérifie ta connexion.')),
+          data: (adresses) => adresses.isEmpty
+              ? const EtatVide(
+                  icone: Icons.location_off_outlined,
+                  titre: 'Aucune adresse enregistrée',
+                  message:
+                      'Ajoute ton domicile ou ton travail pour créer une mission plus vite.',
+                )
+              : ListView.separated(
+                  padding: const EdgeInsets.fromLTRB(24, 8, 24, 100),
+                  itemCount: adresses.length,
+                  separatorBuilder: (_, __) => const SizedBox(height: 10),
+                  itemBuilder: (context, i) {
+                    final a = adresses[i];
+                    return InkWell(
+                      onTap: () => _ouvrirFeuille(context, ref, a),
                       borderRadius: BorderRadius.circular(16),
-                      border: Border.all(color: AppColors.border),
-                    ),
-                    child: Row(
-                      children: [
-                        Container(
-                          width: 42,
-                          height: 42,
-                          decoration: BoxDecoration(
-                              color: AppColors.primary.withValues(alpha: 0.1),
-                              borderRadius: BorderRadius.circular(12)),
-                          child: Icon(adresse.icone,
-                              color: AppColors.primary, size: 20),
+                      child: Container(
+                        padding: const EdgeInsets.all(16),
+                        decoration: BoxDecoration(
+                          color: AppColors.surface,
+                          borderRadius: BorderRadius.circular(16),
+                          border: Border.all(color: AppColors.border),
                         ),
-                        const SizedBox(width: 14),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(adresse.libelle,
-                                  style: const TextStyle(
-                                      fontWeight: FontWeight.w600)),
-                              Text(adresse.details,
-                                  style: Theme.of(context).textTheme.bodySmall),
-                            ],
-                          ),
+                        child: Row(
+                          children: [
+                            Container(
+                              width: 42,
+                              height: 42,
+                              decoration: BoxDecoration(
+                                  color:
+                                      AppColors.primary.withValues(alpha: 0.1),
+                                  borderRadius: BorderRadius.circular(12)),
+                              child: Icon(_icone(a.libelle),
+                                  color: AppColors.primary, size: 20),
+                            ),
+                            const SizedBox(width: 14),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(a.libelle,
+                                      style: const TextStyle(
+                                          fontWeight: FontWeight.w600)),
+                                  Text(a.details,
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .bodySmall),
+                                ],
+                              ),
+                            ),
+                            IconButton(
+                              onPressed: () => _supprimer(context, ref, a),
+                              icon: const Icon(Icons.delete_outline_rounded,
+                                  color: AppColors.danger, size: 20),
+                            ),
+                          ],
                         ),
-                        IconButton(
-                          onPressed: () =>
-                              setState(() => _adresses.removeAt(index)),
-                          icon: const Icon(Icons.delete_outline_rounded,
-                              color: AppColors.danger, size: 20),
-                        ),
-                      ],
-                    ),
-                  );
-                },
-              ),
+                      ),
+                    );
+                  },
+                ),
+        ),
       ),
       floatingActionButton: FloatingActionButton.extended(
-        onPressed: _ajouterAdresse,
+        onPressed: () => _ouvrirFeuille(context, ref),
         icon: const Icon(Icons.add_rounded),
         label: const Text('Ajouter'),
       ),
@@ -130,17 +165,27 @@ class _MesAdressesScreenState extends State<MesAdressesScreen> {
   }
 }
 
-class _FeuilleAjoutAdresse extends StatefulWidget {
-  final void Function(String libelle, String details) onAjouter;
-  const _FeuilleAjoutAdresse({required this.onAjouter});
+class _FeuilleAdresse extends StatefulWidget {
+  final AdresseEnregistree? existante;
+  const _FeuilleAdresse({this.existante});
 
   @override
-  State<_FeuilleAjoutAdresse> createState() => _FeuilleAjoutAdresseState();
+  State<_FeuilleAdresse> createState() => _FeuilleAdresseState();
 }
 
-class _FeuilleAjoutAdresseState extends State<_FeuilleAjoutAdresse> {
-  final _libelleController = TextEditingController();
-  final _detailsController = TextEditingController();
+class _FeuilleAdresseState extends State<_FeuilleAdresse> {
+  late final _libelle =
+      TextEditingController(text: widget.existante?.libelle ?? '');
+  late final _details =
+      TextEditingController(text: widget.existante?.details ?? '');
+  final _formKey = GlobalKey<FormState>();
+
+  @override
+  void dispose() {
+    _libelle.dispose();
+    _details.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -151,38 +196,52 @@ class _FeuilleAjoutAdresseState extends State<_FeuilleAjoutAdresse> {
         color: AppColors.surface,
         borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
       ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Text('Nouvelle adresse',
-              style: Theme.of(context).textTheme.titleLarge),
-          const SizedBox(height: 20),
-          TextField(
-            controller: _libelleController,
-            decoration:
-                const InputDecoration(labelText: 'Nom (ex. Domicile, Travail)'),
-          ),
-          const SizedBox(height: 16),
-          TextField(
-            controller: _detailsController,
-            decoration: const InputDecoration(labelText: 'Adresse complète'),
-          ),
-          const SizedBox(height: 24),
-          SizedBox(
-            height: 50,
-            child: ElevatedButton(
-              onPressed: () {
-                if (_libelleController.text.trim().isEmpty ||
-                    _detailsController.text.trim().isEmpty) return;
-                widget.onAjouter(_libelleController.text.trim(),
-                    _detailsController.text.trim());
-                Navigator.of(context).pop();
-              },
-              child: const Text('Ajouter'),
+      child: Form(
+        key: _formKey,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+                widget.existante == null
+                    ? 'Nouvelle adresse'
+                    : 'Modifier l\'adresse',
+                style: Theme.of(context).textTheme.titleLarge),
+            const SizedBox(height: 20),
+            TextFormField(
+              controller: _libelle,
+              maxLength: 40,
+              decoration: const InputDecoration(
+                  labelText: 'Nom (ex. Domicile, Travail)', counterText: ''),
+              validator: (v) =>
+                  (v == null || v.trim().length < 2) ? 'Nom trop court' : null,
             ),
-          ),
-        ],
+            const SizedBox(height: 16),
+            TextFormField(
+              controller: _details,
+              maxLength: 200,
+              decoration: const InputDecoration(
+                  labelText: 'Adresse complète (quartier, repère)',
+                  counterText: ''),
+              validator: (v) => (v == null || v.trim().length < 3)
+                  ? 'Adresse trop courte'
+                  : null,
+            ),
+            const SizedBox(height: 24),
+            SizedBox(
+              height: 50,
+              child: ElevatedButton(
+                onPressed: () {
+                  if (!_formKey.currentState!.validate()) return;
+                  Navigator.of(context)
+                      .pop((_libelle.text.trim(), _details.text.trim()));
+                },
+                child:
+                    Text(widget.existante == null ? 'Ajouter' : 'Enregistrer'),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }

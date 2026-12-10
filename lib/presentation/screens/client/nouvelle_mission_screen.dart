@@ -3,39 +3,43 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_map/flutter_map.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:geocoding/geocoding.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:go_router/go_router.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:latlong2/latlong.dart';
+import '../../../core/services/itineraire_service.dart';
 import '../../../core/theme/app_colors.dart';
+import '../../../core/utils/formatage.dart';
 import '../../../core/utils/lien_localisation.dart';
+import '../../../data/providers.dart';
+import '../../../data/repositories/compte_repository.dart';
+import '../../../domain/entities/brouillon_mission.dart';
+import '../../../domain/entities/tarifs.dart';
 
 enum _EtapeMission { position, details }
 
 enum _TypeDestinataire { moiMeme, autrePersonne }
 
-/// Écran de création de mission. Deux étapes internes :
-/// 1. Positionnement départ/arrivée sur carte OpenStreetMap (pin fixe façon
-///    Uber/Bolt — c'est la carte qui bouge sous le pin, pas l'inverse), avec
-///    en option une adresse saisie à la main et un bouton "ma position"
-/// 2. Détails de la mission : colis, destinataire, point de repère
+/// Création de mission en deux étapes :
+/// 1. départ/arrivée sur carte OpenStreetMap (pin fixe), avec raccourcis
+///    vers les adresses enregistrées, lien Google Maps collé ou saisie ;
+/// 2. détails : colis, destinataire (raccourcis vers les favoris), repère,
+///    qui paie, et prix calculé avec les tarifs de l'admin et la distance
+///    réelle par la route (refus au-delà de la distance maximale).
 ///
-/// La carte utilise flutter_map + OpenStreetMap : aucune clé API ni
-/// facturation. Pour la production, prévoir un fournisseur de tuiles dédié
-/// (la politique d'usage d'OSM interdit un trafic intensif sur ses
-/// serveurs publics).
-///
-/// Voir cahier des charges 2.4 et 2.5 pour la logique des trois cas de
-/// destinataire (lui-même / autre avec compte / autre sans compte).
-class NouvelleMissionScreen extends StatefulWidget {
+/// La mission est créée dans Firestore quand le client choisit son livreur.
+/// Photo du lieu et SMS de suivi : plan Blaze (Storage / Cloud Functions).
+class NouvelleMissionScreen extends ConsumerStatefulWidget {
   const NouvelleMissionScreen({super.key});
 
   @override
-  State<NouvelleMissionScreen> createState() => _NouvelleMissionScreenState();
+  ConsumerState<NouvelleMissionScreen> createState() =>
+      _NouvelleMissionScreenState();
 }
 
-class _NouvelleMissionScreenState extends State<NouvelleMissionScreen> {
+class _NouvelleMissionScreenState extends ConsumerState<NouvelleMissionScreen> {
   static const _invite = 'Déplace la carte pour choisir un point';
 
   final _picker = ImagePicker();
@@ -44,10 +48,10 @@ class _NouvelleMissionScreenState extends State<NouvelleMissionScreen> {
   Timer? _delaiGeocodage;
 
   _EtapeMission _etape = _EtapeMission.position;
-  bool _choixDepart = true; // true = on positionne le départ, false = l'arrivée
+  bool _choixDepart = true;
 
-  // Position par défaut : Cotonou
-  static const _positionParDefaut = LatLng(6.3703, 2.3912);
+  // Position par défaut : Parakou (zone de lancement).
+  static const _positionParDefaut = LatLng(9.3372, 2.6303);
 
   LatLng _positionCarte = _positionParDefaut;
   String _adresseAffichee = _invite;
@@ -61,8 +65,6 @@ class _NouvelleMissionScreenState extends State<NouvelleMissionScreen> {
   LatLng? _positionArrivee;
   String? _adresseArrivee;
 
-  // Adresse saisie à la main (facultatif) : si remplie, elle remplace
-  // l'adresse trouvée automatiquement par la carte.
   final _adresseSaisieController = TextEditingController();
   final _pointRepereController = TextEditingController();
   final _descriptionColisController = TextEditingController();
@@ -71,9 +73,43 @@ class _NouvelleMissionScreenState extends State<NouvelleMissionScreen> {
 
   _TypeDestinataire _typeDestinataire = _TypeDestinataire.moiMeme;
   XFile? _photoLieu;
-  bool _chargementEnvoi = false;
-  bool _envoyerSmsSuivi = true;
-  bool _destinataireConfirmePosition = true;
+  bool _payeParDestinataire = false;
+  double? _distanceRouteKm;
+  bool _calculDistance = false;
+  bool _ajouterAuxFavoris = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _proposerLienCopie());
+  }
+
+  /// Si un lien de localisation est déjà copié, on propose de l'utiliser.
+  Future<void> _proposerLienCopie() async {
+    try {
+      final d = await Clipboard.getData(Clipboard.kTextPlain);
+      final texte = d?.text?.trim() ?? '';
+      if (!mounted ||
+          texte.isEmpty ||
+          !LienLocalisation.ressembleAUnLien(texte)) {
+        return;
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content:
+              const Text('Un lien de localisation est copié. L\'utiliser ?'),
+          duration: const Duration(seconds: 8),
+          action: SnackBarAction(
+            label: 'Utiliser',
+            onPressed: () {
+              _adresseSaisieController.text = texte;
+              _chercherDepuisTexte(texte);
+            },
+          ),
+        ),
+      );
+    } catch (_) {}
+  }
 
   @override
   void dispose() {
@@ -87,9 +123,6 @@ class _NouvelleMissionScreenState extends State<NouvelleMissionScreen> {
     super.dispose();
   }
 
-  /// Appelé à chaque mouvement de la carte. On ne cherche l'adresse qu'une
-  /// fois que l'utilisateur a arrêté de bouger (délai de 600 ms), pour ne
-  /// pas saturer le service de géocodage.
   void _surMouvementCarte(MapCamera camera, bool parGeste) {
     _positionCarte = camera.center;
     if (!parGeste) return;
@@ -102,12 +135,10 @@ class _NouvelleMissionScreenState extends State<NouvelleMissionScreen> {
   Future<void> _utiliserPositionActuelle() async {
     setState(() => _localisationEnCours = true);
     try {
-      final serviceActif = await Geolocator.isLocationServiceEnabled();
-      if (!serviceActif) {
+      if (!await Geolocator.isLocationServiceEnabled()) {
         _afficherErreur('Active la localisation (GPS) de ton téléphone');
         return;
       }
-
       var permission = await Geolocator.checkPermission();
       if (permission == LocationPermission.denied) {
         permission = await Geolocator.requestPermission();
@@ -127,8 +158,6 @@ class _NouvelleMissionScreenState extends State<NouvelleMissionScreen> {
           ),
         );
       } on TimeoutException {
-        // GPS trop long à répondre (intérieur, signal faible) : on tente
-        // la dernière position connue du téléphone.
         final derniere = await Geolocator.getLastKnownPosition();
         if (derniere == null) {
           _afficherErreur(
@@ -138,23 +167,49 @@ class _NouvelleMissionScreenState extends State<NouvelleMissionScreen> {
         position = derniere;
       }
 
-      final nouvellePosition = LatLng(position.latitude, position.longitude);
-      _positionCarte = nouvellePosition;
-      _carteController.move(nouvellePosition, 16);
-      await _actualiserAdresse(nouvellePosition);
+      final nouvelle = LatLng(position.latitude, position.longitude);
+      _positionCarte = nouvelle;
+      _carteController.move(nouvelle, 16);
+      await _actualiserAdresse(nouvelle);
     } on PermissionDefinitionsNotFoundException {
       _afficherErreur(
           'Permissions de localisation absentes du AndroidManifest.xml');
     } catch (e) {
       debugPrint('Erreur géolocalisation : $e');
-      _afficherErreur('Impossible de récupérer ta position ($e)');
+      _afficherErreur('Impossible de récupérer ta position');
     } finally {
       if (mounted) setState(() => _localisationEnCours = false);
     }
   }
 
-  /// Colle le contenu du presse-papiers (lien Google Maps, coordonnées ou
-  /// simple adresse) dans le champ, puis lance l'analyse.
+  /// Raccourci vers une adresse enregistrée : on remplit la saisie et on
+  /// essaie de placer la carte dessus.
+  Future<void> _utiliserAdresseEnregistree(AdresseEnregistree a) async {
+    _adresseSaisieController.text = a.details;
+    _longueurSaisiePrecedente = a.details.length;
+    setState(() => _chargementAdresse = true);
+    try {
+      final lieux = await _geocoding.locationFromAddress('${a.details}, Bénin');
+      if (!mounted) return;
+      if (lieux.isNotEmpty) {
+        final p = LatLng(lieux.first.latitude, lieux.first.longitude);
+        _positionCarte = p;
+        _carteController.move(p, 17);
+        _afficherSucces('« ${a.libelle} » placé sur la carte');
+      } else {
+        _afficherInfo(
+            'Adresse « ${a.libelle} » utilisée. Ajuste le pin si besoin.');
+      }
+    } catch (_) {
+      if (mounted) {
+        _afficherInfo(
+            'Adresse « ${a.libelle} » utilisée. Ajuste le pin si besoin.');
+      }
+    } finally {
+      if (mounted) setState(() => _chargementAdresse = false);
+    }
+  }
+
   Future<void> _collerDepuisPressePapiers() async {
     final donnees = await Clipboard.getData(Clipboard.kTextPlain);
     final texte = donnees?.text?.trim() ?? '';
@@ -169,28 +224,29 @@ class _NouvelleMissionScreenState extends State<NouvelleMissionScreen> {
     }
   }
 
-  /// Retrouve un point sur la carte à partir d'un lien Google Maps ou de
-  /// coordonnées. En cas d'échec, on garde la saisie manuelle : la
-  /// personne peut toujours décrire le lieu elle-même.
   Future<void> _chercherDepuisTexte(String texte) async {
     if (_rechercheLienEnCours) return;
     setState(() => _rechercheLienEnCours = true);
     try {
-      final resultat = await LienLocalisation.resoudre(texte);
+      final resultat =
+          await LienLocalisation.resoudre(texte, reference: _positionCarte);
       var position = resultat.position;
 
+      // Pas de coordonnées mais un nom de lieu : on le cherche.
       if (position == null && resultat.nomLieu != null) {
         try {
-          final lieux = await _geocoding.locationFromAddress(resultat.nomLieu!);
-          if (lieux.isNotEmpty)
+          final lieux = await _geocoding
+              .locationFromAddress('${resultat.nomLieu}, Bénin');
+          if (lieux.isNotEmpty) {
             position = LatLng(lieux.first.latitude, lieux.first.longitude);
+          }
         } catch (_) {}
       }
       if (!mounted) return;
 
       if (position == null) {
         _afficherErreur(
-            'Lien non reconnu. Écris le lieu toi-même dans le champ ou ajoute un point de repère.');
+            'Lien non reconnu. Vérifie ta connexion, ou écris le lieu toi-même.');
         return;
       }
 
@@ -198,7 +254,14 @@ class _NouvelleMissionScreenState extends State<NouvelleMissionScreen> {
       _longueurSaisiePrecedente = 0;
       _positionCarte = position;
       _carteController.move(position, 17);
-      await _actualiserAdresse(position);
+
+      // Remplit la case avec le nom du lieu s'il est connu,
+      // sinon avec l'adresse trouvée par la carte.
+      if (resultat.nomLieu != null) {
+        setState(() => _adresseAffichee = resultat.nomLieu!);
+      } else {
+        await _actualiserAdresse(position);
+      }
       _afficherSucces('Position retrouvée sur la carte');
     } finally {
       if (mounted) setState(() => _rechercheLienEnCours = false);
@@ -229,15 +292,11 @@ class _NouvelleMissionScreenState extends State<NouvelleMissionScreen> {
 
   void _confirmerPosition() {
     final saisie = _adresseSaisieController.text.trim();
-
-    // Un lien ou des coordonnées non encore analysés : on les analyse
-    // d'abord au lieu de les enregistrer comme "adresse".
     if (saisie.isNotEmpty && LienLocalisation.ressembleAUnLien(saisie)) {
       _chercherDepuisTexte(saisie);
       return;
     }
     final adresse = saisie.isNotEmpty ? saisie : _adresseAffichee;
-
     if (adresse == _invite) {
       _afficherErreur('Déplace la carte ou saisis une adresse pour continuer');
       return;
@@ -254,8 +313,26 @@ class _NouvelleMissionScreenState extends State<NouvelleMissionScreen> {
     } else {
       _positionArrivee = _positionCarte;
       _adresseArrivee = adresse;
-      setState(() => _etape = _EtapeMission.details);
+      setState(() {
+        _etape = _EtapeMission.details;
+        _distanceRouteKm = null;
+      });
+      _calculerDistance();
     }
+  }
+
+  /// Distance réelle par la route, pour un prix juste.
+  Future<void> _calculerDistance() async {
+    final a = _positionDepart;
+    final b = _positionArrivee;
+    if (a == null || b == null) return;
+    setState(() => _calculDistance = true);
+    final trajet = await ItineraireService.calculer(a, b);
+    if (!mounted) return;
+    setState(() {
+      _distanceRouteKm = trajet?.distanceKm;
+      _calculDistance = false;
+    });
   }
 
   Future<void> _choisirPhotoLieu() async {
@@ -276,17 +353,32 @@ class _NouvelleMissionScreenState extends State<NouvelleMissionScreen> {
     );
   }
 
+  void _afficherInfo(String message) {
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  void _choisirFavori(DestinataireFavori f) {
+    setState(() {
+      _nomDestinataireController.text = f.nom;
+      _telephoneDestinataireController.text = f.telephone;
+      _ajouterAuxFavoris = false;
+    });
+  }
+
   void _envoyerMission() {
-    if (_typeDestinataire == _TypeDestinataire.autrePersonne) {
-      if (_nomDestinataireController.text.trim().isEmpty ||
-          _telephoneDestinataireController.text.trim().isEmpty) {
+    final autre = _typeDestinataire == _TypeDestinataire.autrePersonne;
+    final nom = _nomDestinataireController.text.trim();
+    final tel = _telephoneDestinataireController.text.trim();
+
+    if (autre) {
+      if (nom.isEmpty || tel.isEmpty) {
         _afficherErreur('Renseigne le nom et le téléphone du destinataire');
         return;
       }
-      if (!RegExp(r'^\d{10}$')
-          .hasMatch(_telephoneDestinataireController.text.trim())) {
+      if (!RegExp(r'^01\d{8}$').hasMatch(tel)) {
         _afficherErreur(
-            'Le téléphone du destinataire doit contenir 10 chiffres');
+            'Le téléphone du destinataire doit avoir 10 chiffres et commencer par 01');
         return;
       }
     }
@@ -295,24 +387,55 @@ class _NouvelleMissionScreenState extends State<NouvelleMissionScreen> {
       return;
     }
 
-    setState(() => _chargementEnvoi = true);
+    final brouillon = _construireBrouillon();
+    if (brouillon == null) {
+      _afficherErreur('Reprends les points de départ et d\'arrivée');
+      return;
+    }
+    if (_calculDistance) {
+      _afficherInfo('Calcul du trajet en cours, patiente un instant');
+      return;
+    }
+    if (brouillon.tropLoin) {
+      _afficherErreur(
+          'Course de ${brouillon.distanceKm} km : Livo livre jusqu\'à '
+          '${brouillon.tarifs.distanceMaxKm.toStringAsFixed(0)} km pour l\'instant.');
+      return;
+    }
 
-    // TODO : une fois Firebase branché, créer le document dans missions/
-    // avec statut = 'en_attente_choix' avant de naviguer (voir cahier des
-    // charges 2.4 — sélection manuelle par le client).
-    //
-    // Si le destinataire est une autre personne (et envoyerSmsSuivi) : une
-    // Cloud Function (jamais l'app) crée un jeton de suivi long et aléatoire
-    // pour cette mission, puis envoie au destinataire le lien de suivi
-    // par SMS. Si son numéro correspond à un compte Livo, elle envoie en
-    // plus une notification push (FCM). Le lien ne donne accès qu'à cette
-    // mission, en lecture seule, et expire après la livraison.
+    // Enregistre le nouveau destinataire dans les favoris (sans bloquer).
+    final uid = ref.read(uidConnecteProvider);
+    if (autre && _ajouterAuxFavoris && uid != null) {
+      ref
+          .read(compteRepositoryProvider)
+          .ajouterDestinataire(uid, nom, tel)
+          .catchError((_) {});
+    }
 
-    debugPrint(
-        'Mission : $_adresseDepart -> $_adresseArrivee, ${_descriptionColisController.text}');
+    context.push('/client/liste-livreurs', extra: brouillon);
+  }
 
-    setState(() => _chargementEnvoi = false);
-    if (mounted) context.push('/client/liste-livreurs');
+  BrouillonMission? _construireBrouillon() {
+    final depart = _positionDepart;
+    final arrivee = _positionArrivee;
+    if (depart == null || arrivee == null) return null;
+    final autre = _typeDestinataire == _TypeDestinataire.autrePersonne;
+    return BrouillonMission(
+      departAdresse: _adresseDepart ?? '',
+      departPosition: depart,
+      arriveeAdresse: _adresseArrivee ?? '',
+      arriveePosition: arrivee,
+      repere: _pointRepereController.text,
+      description: _descriptionColisController.text,
+      destinataireAutre: autre,
+      nomDestinataire: autre ? _nomDestinataireController.text : '',
+      telephoneDestinataire: autre ? _telephoneDestinataireController.text : '',
+      payeParDestinataire: autre && _payeParDestinataire,
+      tarifs: ref
+          .read(tarifsProvider)
+          .maybeWhen(data: (t) => t, orElse: () => Tarifs.defaut),
+      distanceRouteKm: _distanceRouteKm,
+    );
   }
 
   @override
@@ -325,8 +448,13 @@ class _NouvelleMissionScreenState extends State<NouvelleMissionScreen> {
     );
   }
 
-  // --- Étape 1 : sélection des positions sur la carte ---
+  // --- Étape 1 : positions sur la carte ---
   Widget _construireEtapePosition() {
+    final adresses = ref
+        .watch(adressesProvider)
+        .maybeWhen(data: (l) => l, orElse: () => const <AdresseEnregistree>[]);
+    final decalage = adresses.isEmpty ? 0.0 : 52.0;
+
     return Stack(
       children: [
         FlutterMap(
@@ -335,7 +463,7 @@ class _NouvelleMissionScreenState extends State<NouvelleMissionScreen> {
             initialCenter: _positionParDefaut,
             initialZoom: 15,
             onPositionChanged: _surMouvementCarte,
-            interactionOptions: InteractionOptions(
+            interactionOptions: const InteractionOptions(
               flags: InteractiveFlag.all & ~InteractiveFlag.rotate,
             ),
           ),
@@ -346,12 +474,10 @@ class _NouvelleMissionScreenState extends State<NouvelleMissionScreen> {
             ),
           ],
         ),
-
-        // Mention obligatoire des données OpenStreetMap
-        const Positioned(
+        Positioned(
           left: 8,
-          bottom: 330,
-          child: DecoratedBox(
+          bottom: 330 + decalage,
+          child: const DecoratedBox(
             decoration: BoxDecoration(color: Color(0xCCFFFFFF)),
             child: Padding(
               padding: EdgeInsets.symmetric(horizontal: 4, vertical: 1),
@@ -359,8 +485,6 @@ class _NouvelleMissionScreenState extends State<NouvelleMissionScreen> {
             ),
           ),
         ),
-
-        // Pin fixe au centre de l'écran
         const IgnorePointer(
           child: Center(
             child: Padding(
@@ -370,8 +494,6 @@ class _NouvelleMissionScreenState extends State<NouvelleMissionScreen> {
             ),
           ),
         ),
-
-        // Bouton retour
         SafeArea(
           child: Padding(
             padding: const EdgeInsets.all(16),
@@ -394,11 +516,9 @@ class _NouvelleMissionScreenState extends State<NouvelleMissionScreen> {
             ),
           ),
         ),
-
-        // Bouton "ma position"
         Positioned(
           right: 16,
-          bottom: 340,
+          bottom: 340 + decalage,
           child: _BoutonRond(
             icone: _localisationEnCours
                 ? Icons.hourglass_top_rounded
@@ -406,8 +526,6 @@ class _NouvelleMissionScreenState extends State<NouvelleMissionScreen> {
             onTap: _localisationEnCours ? () {} : _utiliserPositionActuelle,
           ),
         ),
-
-        // Carte du bas : adresse + saisie facultative + confirmation
         Align(
           alignment: Alignment.bottomCenter,
           child: Container(
@@ -437,6 +555,26 @@ class _NouvelleMissionScreenState extends State<NouvelleMissionScreen> {
                       ),
                     ],
                   ),
+                  if (adresses.isNotEmpty) ...[
+                    const SizedBox(height: 10),
+                    SizedBox(
+                      height: 40,
+                      child: ListView.separated(
+                        scrollDirection: Axis.horizontal,
+                        itemCount: adresses.length,
+                        separatorBuilder: (_, __) => const SizedBox(width: 8),
+                        itemBuilder: (context, i) {
+                          final a = adresses[i];
+                          return ActionChip(
+                            avatar: const Icon(Icons.bookmark_rounded,
+                                size: 16, color: AppColors.primary),
+                            label: Text(a.libelle),
+                            onPressed: () => _utiliserAdresseEnregistree(a),
+                          );
+                        },
+                      ),
+                    ),
+                  ],
                   const SizedBox(height: 10),
                   Container(
                     padding: const EdgeInsets.all(14),
@@ -466,8 +604,6 @@ class _NouvelleMissionScreenState extends State<NouvelleMissionScreen> {
                     controller: _adresseSaisieController,
                     textInputAction: TextInputAction.done,
                     onChanged: (valeur) {
-                      // Un grand saut de longueur = un collage : si c'est un
-                      // lien ou des coordonnées, on les analyse tout de suite.
                       final saut = valeur.length - _longueurSaisiePrecedente;
                       _longueurSaisiePrecedente = valeur.length;
                       if (saut > 8 &&
@@ -476,8 +612,9 @@ class _NouvelleMissionScreenState extends State<NouvelleMissionScreen> {
                       }
                     },
                     onSubmitted: (valeur) {
-                      if (LienLocalisation.ressembleAUnLien(valeur))
+                      if (LienLocalisation.ressembleAUnLien(valeur)) {
                         _chercherDepuisTexte(valeur);
+                      }
                     },
                     decoration: InputDecoration(
                       hintText:
@@ -520,8 +657,16 @@ class _NouvelleMissionScreenState extends State<NouvelleMissionScreen> {
     );
   }
 
-  // --- Étape 2 : détails de la mission ---
+  // --- Étape 2 : détails ---
   Widget _construireEtapeDetails() {
+    ref.watch(tarifsProvider); // recalcule le prix si l'admin change les tarifs
+    final favoris = ref
+        .watch(destinatairesFavorisProvider)
+        .maybeWhen(data: (l) => l, orElse: () => const <DestinataireFavori>[]);
+    final telSaisi = _telephoneDestinataireController.text.trim();
+    final dejaFavori = favoris.any((f) => f.telephone == telSaisi);
+    final brouillon = _construireBrouillon();
+
     return SafeArea(
       child: Column(
         children: [
@@ -545,7 +690,6 @@ class _NouvelleMissionScreenState extends State<NouvelleMissionScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  // --- Récap trajet ---
                   Container(
                     padding: const EdgeInsets.all(16),
                     decoration: BoxDecoration(
@@ -576,7 +720,6 @@ class _NouvelleMissionScreenState extends State<NouvelleMissionScreen> {
                     ),
                   ),
                   const SizedBox(height: 24),
-
                   Text('Point de repère (optionnel)',
                       style: Theme.of(context).textTheme.titleLarge),
                   const SizedBox(height: 4),
@@ -585,6 +728,7 @@ class _NouvelleMissionScreenState extends State<NouvelleMissionScreen> {
                   const SizedBox(height: 10),
                   TextFormField(
                     controller: _pointRepereController,
+                    inputFormatters: [LengthLimitingTextInputFormatter(200)],
                     decoration: const InputDecoration(
                       hintText: 'Ex. Près du grand manguier, maison bleue',
                       prefixIcon: Icon(Icons.push_pin_outlined,
@@ -592,7 +736,6 @@ class _NouvelleMissionScreenState extends State<NouvelleMissionScreen> {
                     ),
                   ),
                   const SizedBox(height: 12),
-
                   GestureDetector(
                     onTap: _choisirPhotoLieu,
                     child: Container(
@@ -614,25 +757,27 @@ class _NouvelleMissionScreenState extends State<NouvelleMissionScreen> {
                             const Icon(Icons.add_a_photo_outlined,
                                 color: AppColors.textSecondary, size: 22),
                           const SizedBox(width: 12),
-                          Text(
-                            _photoLieu != null
-                                ? 'Photo ajoutée'
-                                : 'Ajouter une photo du lieu (optionnel)',
-                            style:
-                                const TextStyle(color: AppColors.textSecondary),
+                          Expanded(
+                            child: Text(
+                              _photoLieu != null
+                                  ? 'Photo ajoutée (envoi au livreur bientôt)'
+                                  : 'Photo du lieu (bientôt disponible)',
+                              style: const TextStyle(
+                                  color: AppColors.textSecondary),
+                            ),
                           ),
                         ],
                       ),
                     ),
                   ),
                   const SizedBox(height: 24),
-
                   Text('Description du colis',
                       style: Theme.of(context).textTheme.titleLarge),
                   const SizedBox(height: 10),
                   TextFormField(
                     controller: _descriptionColisController,
                     maxLines: 2,
+                    inputFormatters: [LengthLimitingTextInputFormatter(300)],
                     decoration: const InputDecoration(
                       hintText: 'Ex. Un carton de vêtements, environ 3 kg',
                       prefixIcon: Icon(Icons.inventory_2_outlined,
@@ -640,7 +785,6 @@ class _NouvelleMissionScreenState extends State<NouvelleMissionScreen> {
                     ),
                   ),
                   const SizedBox(height: 24),
-
                   Text('Qui reçoit le colis ?',
                       style: Theme.of(context).textTheme.titleLarge),
                   const SizedBox(height: 12),
@@ -669,11 +813,31 @@ class _NouvelleMissionScreenState extends State<NouvelleMissionScreen> {
                       ),
                     ],
                   ),
-
                   if (_typeDestinataire == _TypeDestinataire.autrePersonne) ...[
+                    if (favoris.isNotEmpty) ...[
+                      const SizedBox(height: 16),
+                      Text('Mes favoris',
+                          style: Theme.of(context).textTheme.bodyMedium),
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          for (final f in favoris)
+                            ActionChip(
+                              avatar: const Icon(Icons.star_rounded,
+                                  size: 16, color: AppColors.accent),
+                              label: Text(f.nom),
+                              onPressed: () => _choisirFavori(f),
+                            ),
+                        ],
+                      ),
+                    ],
                     const SizedBox(height: 16),
                     TextFormField(
                       controller: _nomDestinataireController,
+                      textCapitalization: TextCapitalization.words,
+                      inputFormatters: [LengthLimitingTextInputFormatter(60)],
                       decoration: const InputDecoration(
                         labelText: 'Nom du destinataire',
                         prefixIcon: Icon(Icons.badge_outlined,
@@ -684,69 +848,78 @@ class _NouvelleMissionScreenState extends State<NouvelleMissionScreen> {
                     TextFormField(
                       controller: _telephoneDestinataireController,
                       keyboardType: TextInputType.phone,
+                      onChanged: (_) => setState(() {}),
                       inputFormatters: [
                         FilteringTextInputFormatter.digitsOnly,
                         LengthLimitingTextInputFormatter(10)
                       ],
                       decoration: const InputDecoration(
                         labelText: 'Téléphone du destinataire',
+                        hintText: '01 97 00 00 00',
                         prefixIcon: Icon(Icons.phone_outlined,
                             color: AppColors.textSecondary, size: 20),
                       ),
                     ),
+                    if (!dejaFavori && telSaisi.isNotEmpty)
+                      CheckboxListTile(
+                        contentPadding: EdgeInsets.zero,
+                        value: _ajouterAuxFavoris,
+                        activeColor: AppColors.primary,
+                        controlAffinity: ListTileControlAffinity.leading,
+                        onChanged: (v) =>
+                            setState(() => _ajouterAuxFavoris = v ?? false),
+                        title:
+                            const Text('Ajouter à mes destinataires favoris'),
+                      ),
+                    const SizedBox(height: 24),
+                    Text('Qui paie la livraison ?',
+                        style: Theme.of(context).textTheme.titleLarge),
+                    const SizedBox(height: 4),
+                    Text('Le paiement se fait une fois le colis livré',
+                        style: Theme.of(context).textTheme.bodyMedium),
                     const SizedBox(height: 12),
-                    Container(
-                      decoration: BoxDecoration(
-                        color: AppColors.surface,
-                        borderRadius: BorderRadius.circular(16),
-                        border: Border.all(color: AppColors.border),
-                      ),
-                      child: Column(
-                        children: [
-                          SwitchListTile(
-                            value: _envoyerSmsSuivi,
-                            activeColor: AppColors.primary,
-                            onChanged: (v) =>
-                                setState(() => _envoyerSmsSuivi = v),
-                            title: const Text('Envoyer le suivi en direct',
-                                style: TextStyle(fontWeight: FontWeight.w600)),
-                            subtitle: const Text(
-                                'Il reçoit un SMS avec un lien pour suivre le livreur et le point d\'arrivée'),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: _ChoixDestinataire(
+                            label: 'Moi',
+                            icone: Icons.account_balance_wallet_outlined,
+                            selectionne: !_payeParDestinataire,
+                            onTap: () =>
+                                setState(() => _payeParDestinataire = false),
                           ),
-                          const Divider(height: 1),
-                          SwitchListTile(
-                            value: _envoyerSmsSuivi &&
-                                _destinataireConfirmePosition,
-                            activeColor: AppColors.primary,
-                            onChanged: _envoyerSmsSuivi
-                                ? (v) => setState(
-                                    () => _destinataireConfirmePosition = v)
-                                : null,
-                            title: const Text('Il peut confirmer sa position',
-                                style: TextStyle(fontWeight: FontWeight.w600)),
-                            subtitle: const Text(
-                                'Il partage où il se trouve pour guider le livreur jusqu\'à lui'),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: _ChoixDestinataire(
+                            label: 'Le destinataire',
+                            icone: Icons.payments_outlined,
+                            selectionne: _payeParDestinataire,
+                            onTap: () =>
+                                setState(() => _payeParDestinataire = true),
                           ),
-                        ],
-                      ),
+                        ),
+                      ],
                     ),
-                    const SizedBox(height: 10),
+                    const SizedBox(height: 12),
                     Container(
                       padding: const EdgeInsets.all(12),
                       decoration: BoxDecoration(
                         color: AppColors.info.withValues(alpha: 0.08),
                         borderRadius: BorderRadius.circular(12),
                       ),
-                      child: const Row(
+                      child: Row(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Icon(Icons.info_outline_rounded,
+                          const Icon(Icons.info_outline_rounded,
                               color: AppColors.info, size: 18),
-                          SizedBox(width: 8),
+                          const SizedBox(width: 8),
                           Expanded(
                             child: Text(
-                              'S\'il a l\'application Livo, il est aussi notifié directement. Il présente à la livraison le code de remise qu\'il voit sur la page de suivi.',
-                              style: TextStyle(
+                              '${_payeParDestinataire ? 'Le destinataire paie le livreur à la réception.' : 'Tu paies dans l\'app une fois le colis livré.'} '
+                              'C\'est le destinataire qui note le livreur, depuis son lien de suivi. '
+                              'Après acceptation, tu pourras le prévenir par WhatsApp ou SMS.',
+                              style: const TextStyle(
                                   color: AppColors.textSecondary, fontSize: 13),
                             ),
                           ),
@@ -754,10 +927,7 @@ class _NouvelleMissionScreenState extends State<NouvelleMissionScreen> {
                       ),
                     ),
                   ],
-
                   const SizedBox(height: 28),
-
-                  // --- Estimation tarif (placeholder) ---
                   Container(
                     padding: const EdgeInsets.all(18),
                     decoration: BoxDecoration(
@@ -775,15 +945,28 @@ class _NouvelleMissionScreenState extends State<NouvelleMissionScreen> {
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Text('Tarif estimé',
+                              Text(
+                                  _typeDestinataire ==
+                                              _TypeDestinataire.autrePersonne &&
+                                          _payeParDestinataire
+                                      ? 'Tarif estimé, payé par le destinataire'
+                                      : 'Tarif estimé',
                                   style: TextStyle(
                                       color:
                                           Colors.white.withValues(alpha: 0.85),
                                       fontSize: 13)),
-                              const Text(
-                                'Calculé à l\'étape suivante',
+                              Text(
+                                _calculDistance
+                                    ? 'Calcul du trajet...'
+                                    : brouillon == null
+                                        ? '-'
+                                        : brouillon.tropLoin
+                                            ? 'Trop loin : ${brouillon.distanceKm} km (max ${brouillon.tarifs.distanceMaxKm.toStringAsFixed(0)} km)'
+                                            : '${brouillon.distanceParRoute ? '' : '≈ '}${fcfa(brouillon.montant)} · ${brouillon.distanceKm} km',
                                 style: TextStyle(
-                                    color: Colors.white,
+                                    color: brouillon?.tropLoin == true
+                                        ? const Color(0xFFFFD6D2)
+                                        : Colors.white,
                                     fontWeight: FontWeight.w700,
                                     fontSize: 16),
                               ),
@@ -794,19 +977,11 @@ class _NouvelleMissionScreenState extends State<NouvelleMissionScreen> {
                     ),
                   ),
                   const SizedBox(height: 24),
-
                   SizedBox(
                     height: 54,
                     child: ElevatedButton(
-                      onPressed: _chargementEnvoi ? null : _envoyerMission,
-                      child: _chargementEnvoi
-                          ? const SizedBox(
-                              width: 20,
-                              height: 20,
-                              child: CircularProgressIndicator(
-                                  strokeWidth: 2, color: Colors.white),
-                            )
-                          : const Text('Voir les livreurs disponibles'),
+                      onPressed: _envoyerMission,
+                      child: const Text('Voir les livreurs disponibles'),
                     ),
                   ),
                 ],

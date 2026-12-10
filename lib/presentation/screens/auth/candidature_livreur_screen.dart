@@ -1,21 +1,24 @@
 import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:image_picker/image_picker.dart';
 import '../../../core/theme/app_colors.dart';
 import 'package:go_router/go_router.dart';
+import '../../../data/providers.dart';
 
 /// Formulaire de candidature livreur. Collecte les documents et infos
 /// nécessaires à la validation par l'admin (voir cahier des charges,
 /// section 2.2). Même langage visuel que RegisterScreen/LoginScreen.
-class CandidatureLivreurScreen extends StatefulWidget {
+class CandidatureLivreurScreen extends ConsumerStatefulWidget {
   const CandidatureLivreurScreen({super.key});
 
   @override
-  State<CandidatureLivreurScreen> createState() =>
+  ConsumerState<CandidatureLivreurScreen> createState() =>
       _CandidatureLivreurScreenState();
 }
 
-class _CandidatureLivreurScreenState extends State<CandidatureLivreurScreen> {
+class _CandidatureLivreurScreenState
+    extends ConsumerState<CandidatureLivreurScreen> {
   final _formKey = GlobalKey<FormState>();
   final _picker = ImagePicker();
 
@@ -49,7 +52,7 @@ class _CandidatureLivreurScreenState extends State<CandidatureLivreurScreen> {
     });
   }
 
-  void _soumettre() {
+  Future<void> _soumettre() async {
     if (_photoProfil == null) {
       _afficherErreur('Ajoute une photo de profil');
       return;
@@ -62,19 +65,41 @@ class _CandidatureLivreurScreenState extends State<CandidatureLivreurScreen> {
       _afficherErreur('Choisis ton moyen de transport');
       return;
     }
-    if (_formKey.currentState?.validate() ?? false) {
-      setState(() => _chargement = true);
+    if (!(_formKey.currentState?.validate() ?? false)) return;
 
-      // TODO : une fois Firebase branché, uploader _photoProfil et
-      // _piecIdentite vers Firebase Storage, puis créer le document
-      // dans la collection candidatures/ avec statutCandidature = 'en_attente'
-      // (voir firestore.rules — écriture réservée au propriétaire).
+    final uid = ref.read(firebaseAuthProvider).currentUser?.uid;
+    final profil = ref
+        .read(profilUtilisateurProvider)
+        .maybeWhen(data: (p) => p, orElse: () => null);
+    if (uid == null || profil == null) {
+      _afficherErreur('Session introuvable. Reconnecte-toi.');
+      return;
+    }
 
-      debugPrint('Candidature : $_moyenTransport, ${_zoneController.text}');
+    final zones = _zoneController.text
+        .split(RegExp(r'[,;]'))
+        .map((z) => z.trim())
+        .where((z) => z.isNotEmpty)
+        .take(10)
+        .toList();
 
-      setState(() => _chargement = false);
-      if (mounted) context.push('/candidature-envoyee');
-      // TODO : go_router vers un écran de confirmation "Candidature envoyée"
+    setState(() => _chargement = true);
+    try {
+      // Les photos ne sont pas encore téléversées (Storage indisponible sur
+      // le plan gratuit) : seule la candidature est enregistrée.
+      await ref.read(candidatureRepositoryProvider).soumettre(
+            uid: uid,
+            nom: profil.nom,
+            moyenTransport: _moyenTransport!,
+            zones: zones,
+            references: _referencesController.text,
+          );
+      // Le routeur voit le statut « en_attente » ; on ouvre l'écran de confirmation.
+      if (mounted) context.go('/candidature-envoyee');
+    } catch (_) {
+      _afficherErreur('Envoi impossible. Vérifie ta connexion et réessaie.');
+    } finally {
+      if (mounted) setState(() => _chargement = false);
     }
   }
 

@@ -1,18 +1,17 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:go_router/go_router.dart';
 import '../../../core/theme/app_colors.dart';
+import '../../../core/utils/formatage.dart';
 
 enum _Operateur { mtn, moov }
 
-/// Retrait du solde du livreur vers son compte Mobile Money.
+/// Retrait du solde du livreur vers Mobile Money.
 ///
-/// TODO une fois Firebase branché : le bouton appelle une Cloud Function
-/// `demanderRetrait` qui, côté serveur : vérifie le solde réel, applique
-/// minimum et frais, débite le portefeuille dans une transaction
-/// Firestore, puis déclenche le virement via l'API de l'opérateur
-/// (agrégateur type FedaPay / KKiaPay). Le montant affiché ici n'est
-/// jamais une source de vérité.
+/// LIMITE SPARK : les règles interdisent toute écriture de retrait depuis
+/// l'app (c'est voulu). Le vrai retrait passera par une Cloud Function
+/// `demanderRetrait` (plan Blaze + agrégateur FedaPay/KKiaPay) qui vérifie
+/// le solde réel côté serveur. En attendant, le formulaire valide la saisie
+/// et explique que le service arrive bientôt.
 class RetraitScreen extends StatefulWidget {
   final int solde;
   const RetraitScreen({super.key, required this.solde});
@@ -23,14 +22,12 @@ class RetraitScreen extends StatefulWidget {
 
 class _RetraitScreenState extends State<RetraitScreen> {
   static const _minimum = 1000;
-  static const _fraisPourcent = 0.01; // 1 % (valeur de démonstration)
+  static const _fraisPourcent = 0.01; // valeur indicative
 
   final _formKey = GlobalKey<FormState>();
   final _montantController = TextEditingController();
   final _numeroController = TextEditingController();
   _Operateur _operateur = _Operateur.mtn;
-  bool _traitement = false;
-  bool _succes = false;
 
   @override
   void dispose() {
@@ -43,32 +40,31 @@ class _RetraitScreenState extends State<RetraitScreen> {
   int get _frais => (_montant * _fraisPourcent).ceil();
   int get _recu => (_montant - _frais).clamp(0, _montant);
 
-  String _formater(int v) {
-    final s = v.toString();
-    final b = StringBuffer();
-    for (var i = 0; i < s.length; i++) {
-      if (i > 0 && (s.length - i) % 3 == 0) b.write(' ');
-      b.write(s[i]);
-    }
-    return '$b F';
+  void _bientot() {
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Retrait bientôt disponible'),
+        content: const Text(
+            'Les retraits Mobile Money seront activés avec le paiement en ligne. '
+            'Ton solde reste en sécurité sur ton compte Livo.'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Compris')),
+        ],
+      ),
+    );
   }
 
-  Future<void> _confirmer() async {
-    if (!_formKey.currentState!.validate() || _traitement) return;
+  void _confirmer() {
     FocusScope.of(context).unfocus();
-    setState(() => _traitement = true);
-    await Future.delayed(const Duration(seconds: 2));
-    if (!mounted) return;
-    setState(() {
-      _traitement = false;
-      _succes = true;
-    });
+    if (!_formKey.currentState!.validate()) return;
+    _bientot();
   }
 
   @override
   Widget build(BuildContext context) {
-    if (_succes) return _construireSucces();
-
     return Scaffold(
       backgroundColor: AppColors.background,
       appBar: AppBar(
@@ -88,6 +84,28 @@ class _RetraitScreenState extends State<RetraitScreen> {
               children: [
                 Container(
                   width: double.infinity,
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(
+                    color: AppColors.info.withValues(alpha: 0.08),
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.info_outline_rounded,
+                          color: AppColors.info, size: 20),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          'Les retraits seront activés très bientôt, avec le paiement Mobile Money.',
+                          style: Theme.of(context).textTheme.bodySmall,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 16),
+                Container(
+                  width: double.infinity,
                   padding: const EdgeInsets.all(18),
                   decoration: BoxDecoration(
                     gradient: const LinearGradient(
@@ -105,7 +123,7 @@ class _RetraitScreenState extends State<RetraitScreen> {
                               color: Colors.white.withValues(alpha: 0.85))),
                       const SizedBox(height: 4),
                       Text(
-                        _formater(widget.solde),
+                        fcfa(widget.solde),
                         style: const TextStyle(
                             color: Colors.white,
                             fontSize: 28,
@@ -156,9 +174,9 @@ class _RetraitScreenState extends State<RetraitScreen> {
                   ),
                   validator: (v) {
                     if (v == null || v.isEmpty) return 'Le numéro est requis';
-                    // Numéros béninois : 10 chiffres depuis la réforme (préfixe 01).
-                    if (v.length != 10)
+                    if (v.length != 10) {
                       return 'Le numéro doit contenir 10 chiffres';
+                    }
                     return null;
                   },
                 ),
@@ -178,7 +196,7 @@ class _RetraitScreenState extends State<RetraitScreen> {
                   ),
                   validator: (v) {
                     final m = int.tryParse(v ?? '') ?? 0;
-                    if (m < _minimum) return 'Minimum ${_formater(_minimum)}';
+                    if (m < _minimum) return 'Minimum ${fcfa(_minimum)}';
                     if (m > widget.solde) return 'Dépasse ton solde disponible';
                     return null;
                   },
@@ -191,15 +209,16 @@ class _RetraitScreenState extends State<RetraitScreen> {
                     for (final m in [5000, 10000, 20000])
                       if (m <= widget.solde)
                         ActionChip(
-                          label: Text(_formater(m)),
+                          label: Text(fcfa(m)),
                           onPressed: () =>
                               setState(() => _montantController.text = '$m'),
                         ),
-                    ActionChip(
-                      label: const Text('Tout retirer'),
-                      onPressed: () => setState(
-                          () => _montantController.text = '${widget.solde}'),
-                    ),
+                    if (widget.solde >= _minimum)
+                      ActionChip(
+                        label: const Text('Tout retirer'),
+                        onPressed: () => setState(
+                            () => _montantController.text = '${widget.solde}'),
+                      ),
                   ],
                 ),
                 const SizedBox(height: 20),
@@ -213,16 +232,15 @@ class _RetraitScreenState extends State<RetraitScreen> {
                     ),
                     child: Column(
                       children: [
-                        _LigneRecap(
-                            label: 'Montant', valeur: _formater(_montant)),
+                        _LigneRecap(label: 'Montant', valeur: fcfa(_montant)),
                         const SizedBox(height: 8),
                         _LigneRecap(
-                            label: 'Frais (1 %)',
-                            valeur: '- ${_formater(_frais)}'),
+                            label: 'Frais estimés (1 %)',
+                            valeur: '- ${fcfa(_frais)}'),
                         const Divider(height: 24),
                         _LigneRecap(
                             label: 'Tu recevras',
-                            valeur: _formater(_recu),
+                            valeur: fcfa(_recu),
                             fort: true),
                       ],
                     ),
@@ -232,71 +250,12 @@ class _RetraitScreenState extends State<RetraitScreen> {
                   width: double.infinity,
                   height: 56,
                   child: ElevatedButton(
-                    onPressed: _traitement ? null : _confirmer,
-                    child: _traitement
-                        ? const SizedBox(
-                            width: 22,
-                            height: 22,
-                            child: CircularProgressIndicator(
-                                strokeWidth: 2, color: Colors.white),
-                          )
-                        : const Text('Confirmer le retrait'),
+                    onPressed: _confirmer,
+                    child: const Text('Confirmer le retrait'),
                   ),
                 ),
               ],
             ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _construireSucces() {
-    return Scaffold(
-      backgroundColor: AppColors.background,
-      body: SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 28),
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              TweenAnimationBuilder<double>(
-                tween: Tween(begin: 0, end: 1),
-                duration: const Duration(milliseconds: 600),
-                curve: Curves.elasticOut,
-                builder: (context, v, child) =>
-                    Transform.scale(scale: v, child: child),
-                child: Container(
-                  width: 120,
-                  height: 120,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: AppColors.success.withValues(alpha: 0.12),
-                  ),
-                  child: const Icon(Icons.check_rounded,
-                      size: 64, color: AppColors.success),
-                ),
-              ),
-              const SizedBox(height: 28),
-              Text('Retrait en cours',
-                  style: Theme.of(context).textTheme.headlineMedium),
-              const SizedBox(height: 12),
-              Text(
-                '${_formater(_recu)} seront envoyés sur le ${_numeroController.text} '
-                '(${_operateur == _Operateur.mtn ? 'MTN MoMo' : 'Moov Money'}) dans quelques minutes.',
-                textAlign: TextAlign.center,
-                style: Theme.of(context).textTheme.bodyLarge,
-              ),
-              const SizedBox(height: 40),
-              SizedBox(
-                width: double.infinity,
-                height: 54,
-                child: ElevatedButton(
-                  onPressed: () => context.pop(),
-                  child: const Text('Retour au portefeuille'),
-                ),
-              ),
-            ],
           ),
         ),
       ),
@@ -343,11 +302,9 @@ class _CarteOperateur extends StatelessWidget {
             ),
             const SizedBox(width: 8),
             Flexible(
-              child: Text(
-                nom,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontWeight: FontWeight.w600),
-              ),
+              child: Text(nom,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontWeight: FontWeight.w600)),
             ),
           ],
         ),

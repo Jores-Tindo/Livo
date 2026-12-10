@@ -1,68 +1,81 @@
-import 'dart:io';
 import 'package:flutter/material.dart';
-import 'package:image_picker/image_picker.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/theme/app_colors.dart';
+import '../../../data/providers.dart';
+import '../../../domain/entities/utilisateur.dart';
 
-/// Formulaire de modification du profil, commun aux deux rôles (seuls
-/// les champs affichés sont identiques pour l'instant — nom, téléphone,
-/// email, photo). Sauvegarde mockée pour le moment.
-///
-/// TODO une fois Firebase branché : pré-remplir avec les vraies données
-/// de utilisateurs/{uid}, uploader la photo sur Firebase Storage, et
-/// écrire les champs modifiés sur le doc (jamais le rôle ni le statut
-/// de candidature depuis cet écran — voir firestore.rules).
-class ModifierProfilScreen extends StatefulWidget {
+/// Modification du nom et du téléphone (utilisateurs/{uid}).
+/// L'e-mail est l'identifiant de connexion : il n'est pas modifiable ici.
+/// Photo : bientôt (Firebase Storage demande le plan Blaze).
+class ModifierProfilScreen extends ConsumerStatefulWidget {
   const ModifierProfilScreen({super.key});
 
   @override
-  State<ModifierProfilScreen> createState() => _ModifierProfilScreenState();
+  ConsumerState<ModifierProfilScreen> createState() =>
+      _ModifierProfilScreenState();
 }
 
-class _ModifierProfilScreenState extends State<ModifierProfilScreen> {
+class _ModifierProfilScreenState extends ConsumerState<ModifierProfilScreen> {
   final _formKey = GlobalKey<FormState>();
-  final _picker = ImagePicker();
-
-  final _nomController = TextEditingController(text: 'Jores A.');
-  final _telephoneController = TextEditingController(text: '01 97 00 00 00');
-  final _emailController = TextEditingController();
-
-  XFile? _photo;
+  final _nom = TextEditingController();
+  final _telephone = TextEditingController();
+  bool _initialise = false;
   bool _enregistrement = false;
 
   @override
   void dispose() {
-    _nomController.dispose();
-    _telephoneController.dispose();
-    _emailController.dispose();
+    _nom.dispose();
+    _telephone.dispose();
     super.dispose();
   }
 
-  Future<void> _choisirPhoto() async {
-    final image =
-        await _picker.pickImage(source: ImageSource.gallery, imageQuality: 80);
-    if (image != null) setState(() => _photo = image);
-  }
+  String _initiales(String nom) => nom
+      .trim()
+      .split(RegExp(r'\s+'))
+      .where((m) => m.isNotEmpty)
+      .take(2)
+      .map((m) => m[0].toUpperCase())
+      .join();
 
   Future<void> _enregistrer() async {
     if (!(_formKey.currentState?.validate() ?? false)) return;
+    final profil = ref
+        .read(profilUtilisateurProvider)
+        .maybeWhen(data: (p) => p, orElse: () => null);
+    if (profil == null) return;
 
     setState(() => _enregistrement = true);
-    // TODO : une fois Firebase branché, appeler le repository pour
-    // persister ces champs (+ upload photo) via Firestore/Storage.
-    await Future.delayed(const Duration(milliseconds: 600));
-    if (!mounted) return;
-
-    setState(() => _enregistrement = false);
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(
+    try {
+      await ref.read(utilisateurRepositoryProvider).mettreAJourProfil(
+            profil.uid,
+            nom: _nom.text,
+            telephone: _telephone.text,
+            estLivreur: profil.role == RoleUtilisateur.livreur,
+          );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
           content: Text('Profil mis à jour'),
-          backgroundColor: AppColors.success),
-    );
-    Navigator.of(context).pop();
+          backgroundColor: AppColors.success));
+      Navigator.of(context).pop();
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _enregistrement = false);
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('Enregistrement impossible. Vérifie ta connexion.')));
+    }
   }
 
   @override
   Widget build(BuildContext context) {
+    final async = ref.watch(profilUtilisateurProvider);
+    final profil = async.maybeWhen(data: (p) => p, orElse: () => null);
+    if (!_initialise && profil != null) {
+      _nom.text = profil.nom;
+      _telephone.text = profil.telephone;
+      _initialise = true;
+    }
+
     return Scaffold(
       backgroundColor: AppColors.background,
       appBar: AppBar(
@@ -72,102 +85,119 @@ class _ModifierProfilScreenState extends State<ModifierProfilScreen> {
         foregroundColor: AppColors.textPrimary,
       ),
       body: SafeArea(
-        child: Form(
-          key: _formKey,
-          child: ListView(
-            padding: const EdgeInsets.fromLTRB(24, 8, 24, 24),
-            children: [
-              Center(
-                child: GestureDetector(
-                  onTap: _choisirPhoto,
-                  child: Stack(
-                    children: [
-                      Container(
-                        width: 100,
-                        height: 100,
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          color: AppColors.primary.withValues(alpha: 0.1),
-                          image: _photo != null
-                              ? DecorationImage(
-                                  image: FileImage(File(_photo!.path)),
-                                  fit: BoxFit.cover)
-                              : null,
+        child: profil == null
+            ? const Center(child: CircularProgressIndicator())
+            : Form(
+                key: _formKey,
+                child: ListView(
+                  padding: const EdgeInsets.fromLTRB(24, 8, 24, 24),
+                  children: [
+                    Center(
+                      child: GestureDetector(
+                        onTap: () => ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(
+                                content: Text(
+                                    'La photo de profil sera bientôt disponible.'))),
+                        child: Stack(
+                          children: [
+                            Container(
+                              width: 100,
+                              height: 100,
+                              alignment: Alignment.center,
+                              decoration: const BoxDecoration(
+                                shape: BoxShape.circle,
+                                gradient: LinearGradient(
+                                  begin: Alignment.topLeft,
+                                  end: Alignment.bottomRight,
+                                  colors: [
+                                    AppColors.primaryDark,
+                                    AppColors.primary
+                                  ],
+                                ),
+                              ),
+                              child: Text(_initiales(profil.nom),
+                                  style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 34,
+                                      fontWeight: FontWeight.w700)),
+                            ),
+                            Positioned(
+                              right: 0,
+                              bottom: 0,
+                              child: Container(
+                                width: 32,
+                                height: 32,
+                                decoration: const BoxDecoration(
+                                    color: AppColors.accent,
+                                    shape: BoxShape.circle),
+                                child: const Icon(Icons.photo_camera_rounded,
+                                    color: Colors.white, size: 16),
+                              ),
+                            ),
+                          ],
                         ),
-                        child: _photo == null
-                            ? const Icon(Icons.person_rounded,
-                                color: AppColors.primary, size: 48)
-                            : null,
                       ),
-                      Positioned(
-                        right: 0,
-                        bottom: 0,
-                        child: Container(
-                          width: 32,
-                          height: 32,
-                          decoration: const BoxDecoration(
-                              color: AppColors.primary, shape: BoxShape.circle),
-                          child: const Icon(Icons.edit_rounded,
-                              color: Colors.white, size: 16),
-                        ),
+                    ),
+                    const SizedBox(height: 32),
+                    TextFormField(
+                      controller: _nom,
+                      maxLength: 80,
+                      textCapitalization: TextCapitalization.words,
+                      decoration: const InputDecoration(
+                        labelText: 'Nom complet',
+                        counterText: '',
+                        prefixIcon: Icon(Icons.person_outline_rounded,
+                            color: AppColors.textSecondary, size: 20),
                       ),
-                    ],
-                  ),
+                      validator: (v) => (v == null || v.trim().length < 2)
+                          ? 'Le nom est requis (2 caractères minimum)'
+                          : null,
+                    ),
+                    const SizedBox(height: 16),
+                    TextFormField(
+                      controller: _telephone,
+                      keyboardType: TextInputType.phone,
+                      inputFormatters: [
+                        FilteringTextInputFormatter.digitsOnly,
+                        LengthLimitingTextInputFormatter(10),
+                      ],
+                      decoration: const InputDecoration(
+                        labelText: 'Téléphone',
+                        hintText: '0197000000',
+                        prefixIcon: Icon(Icons.phone_outlined,
+                            color: AppColors.textSecondary, size: 20),
+                      ),
+                      validator: (v) => RegExp(r'^01\d{8}$').hasMatch(v ?? '')
+                          ? null
+                          : '10 chiffres commençant par 01',
+                    ),
+                    const SizedBox(height: 16),
+                    TextFormField(
+                      initialValue: profil.email,
+                      enabled: false,
+                      decoration: const InputDecoration(
+                        labelText: 'E-mail (identifiant de connexion)',
+                        prefixIcon: Icon(Icons.mail_outline_rounded,
+                            color: AppColors.textSecondary, size: 20),
+                      ),
+                    ),
+                    const SizedBox(height: 32),
+                    SizedBox(
+                      height: 54,
+                      child: ElevatedButton(
+                        onPressed: _enregistrement ? null : _enregistrer,
+                        child: _enregistrement
+                            ? const SizedBox(
+                                width: 20,
+                                height: 20,
+                                child: CircularProgressIndicator(
+                                    strokeWidth: 2, color: Colors.white))
+                            : const Text('Enregistrer'),
+                      ),
+                    ),
+                  ],
                 ),
               ),
-              const SizedBox(height: 32),
-              TextFormField(
-                controller: _nomController,
-                decoration: const InputDecoration(
-                  labelText: 'Nom complet',
-                  prefixIcon: Icon(Icons.person_outline_rounded,
-                      color: AppColors.textSecondary, size: 20),
-                ),
-                validator: (v) => (v == null || v.trim().isEmpty)
-                    ? 'Le nom est requis'
-                    : null,
-              ),
-              const SizedBox(height: 16),
-              TextFormField(
-                controller: _telephoneController,
-                keyboardType: TextInputType.phone,
-                decoration: const InputDecoration(
-                  labelText: 'Téléphone',
-                  prefixIcon: Icon(Icons.phone_outlined,
-                      color: AppColors.textSecondary, size: 20),
-                ),
-                validator: (v) => (v == null || v.trim().isEmpty)
-                    ? 'Le téléphone est requis'
-                    : null,
-              ),
-              const SizedBox(height: 16),
-              TextFormField(
-                controller: _emailController,
-                keyboardType: TextInputType.emailAddress,
-                decoration: const InputDecoration(
-                  labelText: 'Email (optionnel)',
-                  prefixIcon: Icon(Icons.mail_outline_rounded,
-                      color: AppColors.textSecondary, size: 20),
-                ),
-              ),
-              const SizedBox(height: 32),
-              SizedBox(
-                height: 54,
-                child: ElevatedButton(
-                  onPressed: _enregistrement ? null : _enregistrer,
-                  child: _enregistrement
-                      ? const SizedBox(
-                          width: 20,
-                          height: 20,
-                          child: CircularProgressIndicator(
-                              strokeWidth: 2, color: Colors.white),
-                        )
-                      : const Text('Enregistrer'),
-                ),
-              ),
-            ],
-          ),
-        ),
       ),
     );
   }

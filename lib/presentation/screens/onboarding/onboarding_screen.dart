@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../../../core/theme/app_colors.dart';
+import 'splash_screen.dart';
 
 class _Page {
   final IconData icone;
@@ -21,7 +23,7 @@ const _pages = [
     Icons.location_searching_rounded,
     AppColors.info,
     'Suis ta livraison en direct',
-    'Vois ton livreur avancer sur la carte et reçois une alerte à chaque étape.',
+    'Vois ton livreur avancer sur la carte à chaque étape.',
   ),
   _Page(
     Icons.verified_user_rounded,
@@ -31,10 +33,7 @@ const _pages = [
   ),
 ];
 
-/// Présentation de l'app au premier lancement.
-///
-/// TODO : mémoriser "onboarding vu" avec shared_preferences pour ne
-/// l'afficher qu'une fois.
+/// Présentation de l'app, affichée une seule fois par téléphone.
 class OnboardingScreen extends StatefulWidget {
   const OnboardingScreen({super.key});
 
@@ -54,9 +53,20 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
 
   bool get _derniere => _index == _pages.length - 1;
 
+  /// Mémorise « onboarding vu » puis ouvre l'écran demandé.
+  Future<void> _terminer(String route) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(cleOnboardingVu, true);
+    } catch (_) {
+      // Sans mémoire locale, l'onboarding s'affichera simplement de nouveau.
+    }
+    if (mounted) context.go(route);
+  }
+
   void _suivant() {
     if (_derniere) {
-      context.go('/inscription');
+      _terminer('/inscription');
     } else {
       _controller.nextPage(
           duration: const Duration(milliseconds: 350),
@@ -80,7 +90,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                   opacity: _derniere ? 0 : 1,
                   child: TextButton(
                     onPressed:
-                        _derniere ? null : () => context.go('/inscription'),
+                        _derniere ? null : () => _terminer('/inscription'),
                     child: const Text('Passer'),
                   ),
                 ),
@@ -168,7 +178,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
               duration: const Duration(milliseconds: 200),
               opacity: _derniere ? 1 : 0,
               child: TextButton(
-                onPressed: _derniere ? () => context.go('/connexion') : null,
+                onPressed: _derniere ? () => _terminer('/connexion') : null,
                 child: const Text('J\'ai déjà un compte'),
               ),
             ),

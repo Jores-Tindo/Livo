@@ -1,19 +1,21 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
-import '../../../core/config/app_config.dart';
 import '../../../core/theme/app_colors.dart';
+import '../../../data/providers.dart';
+import '../../../data/repositories/auth_repository.dart';
 
 /// Écran de connexion. Même langage visuel que RegisterScreen (encoche
 /// du header, carte flottante, style des champs) pour que le parcours
 /// d'authentification soit cohérent d'un écran à l'autre.
-class LoginScreen extends StatefulWidget {
+class LoginScreen extends ConsumerStatefulWidget {
   const LoginScreen({super.key});
 
   @override
-  State<LoginScreen> createState() => _LoginScreenState();
+  ConsumerState<LoginScreen> createState() => _LoginScreenState();
 }
 
-class _LoginScreenState extends State<LoginScreen> {
+class _LoginScreenState extends ConsumerState<LoginScreen> {
   final _formKey = GlobalKey<FormState>();
   final _identifiantController = TextEditingController();
   final _motDePasseController = TextEditingController();
@@ -28,66 +30,39 @@ class _LoginScreenState extends State<LoginScreen> {
     super.dispose();
   }
 
-  void _seConnecter() {
-    if (_formKey.currentState?.validate() ?? false) {
-      setState(() => _chargement = true);
+  Future<void> _seConnecter() async {
+    if (!(_formKey.currentState?.validate() ?? false)) return;
 
-      // TODO : une fois Firebase branché, remplacer par un vrai appel
-      // à AuthController/AuthRepository (Firebase Auth signInWithEmailAndPassword
-      // ou équivalent téléphone), puis rediriger selon le rôle de l'utilisateur.
-
-      setState(() => _chargement = false);
-      _entrerEnModeDemo();
+    setState(() => _chargement = true);
+    try {
+      await ref.read(authRepositoryProvider).connecter(
+            email: _identifiantController.text,
+            motDePasse: _motDePasseController.text,
+          );
+      // Rien d'autre à faire : le routeur lit le profil et ouvre l'espace
+      // du bon rôle (client, livreur validé ou candidature en cours).
+    } on ErreurAuth catch (e) {
+      _afficherErreur(e.message);
+    } catch (_) {
+      _afficherErreur('Une erreur est survenue. Réessaie.');
+    } finally {
+      if (mounted) setState(() => _chargement = false);
     }
   }
 
-  /// Sans Firebase, aucun compte n'existe : en mode démo, on laisse choisir
-  /// quel espace ouvrir pour pouvoir tester l'application.
-  /// TODO : supprimer avec AppConfig.modeDemo (le rôle viendra du profil).
-  Future<void> _entrerEnModeDemo() async {
-    if (!AppConfig.modeDemo) return;
-    final route = await showModalBottomSheet<String>(
-      context: context,
-      backgroundColor: AppColors.surface,
-      shape: const RoundedRectangleBorder(
-          borderRadius: BorderRadius.vertical(top: Radius.circular(24))),
-      builder: (ctx) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(24, 20, 24, 16),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text('(Démo) Ouvrir l\'espace…',
-                  style: Theme.of(ctx).textTheme.titleLarge),
-              const SizedBox(height: 8),
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                leading: const Icon(Icons.person_outline_rounded,
-                    color: AppColors.primary),
-                title: const Text('Client'),
-                onTap: () => Navigator.pop(ctx, '/client/accueil'),
-              ),
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                leading: const Icon(Icons.two_wheeler_rounded,
-                    color: AppColors.primary),
-                title: const Text('Livreur'),
-                onTap: () => Navigator.pop(ctx, '/livreur/accueil'),
-              ),
-            ],
-          ),
-        ),
-      ),
+  void _afficherErreur(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(message), backgroundColor: AppColors.danger),
     );
-    if (route != null && mounted) context.go(route);
   }
 
   void _seConnecterAvecGoogle() {
-    // TODO : une fois Firebase branché, intégrer le package google_sign_in
-    // + FirebaseAuth.instance.signInWithCredential(...). L'utilisateur
-    // devra ensuite passer par /choix-profil s'il n'a pas encore de rôle.
-    _entrerEnModeDemo();
+    // TODO : google_sign_in + signInWithCredential (nécessite la SHA-1 dans
+    // la console Firebase). Ensuite, passer par /choix-profil si pas de rôle.
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('La connexion avec Google arrive bientôt.')),
+    );
   }
 
   @override
@@ -222,16 +197,17 @@ class _LoginScreenState extends State<LoginScreen> {
                                   controller: _identifiantController,
                                   keyboardType: TextInputType.emailAddress,
                                   decoration: const InputDecoration(
-                                    labelText: 'Téléphone ou email',
-                                    hintText: 'Ex. 01 97 00 00 00',
+                                    labelText: 'Email',
+                                    hintText: 'tonemail@exemple.com',
                                     prefixIcon: Icon(
                                         Icons.person_outline_rounded,
                                         color: AppColors.textSecondary,
                                         size: 20),
                                   ),
                                   validator: (v) {
-                                    if (v == null || v.trim().isEmpty)
-                                      return 'Ce champ est requis';
+                                    if (v == null || v.trim().isEmpty) {
+                                      return 'L\'email est requis';
+                                    }
                                     return null;
                                   },
                                 ),

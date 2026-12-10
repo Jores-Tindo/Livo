@@ -1,130 +1,379 @@
 rules_version = '2';
 
-// ============================================================
-// RÈGLES DE SÉCURITÉ FIRESTORE
-// Principe directeur : tout est INTERDIT par défaut, on n'autorise
-// que ce qui est explicitement nécessaire. C'est ce qui te protège
-// juridiquement en cas de fuite de données ou de litige (numéros
-// de téléphone, pièces d'identité, position en temps réel, argent).
-// ============================================================
-
+// =====================================================================
+// Règles de sécurité Firestore de Livo (version plan gratuit Spark).
+//
+// Principe : tout est refusé par défaut. Chaque collection ouvre
+// seulement ce dont l'app a besoin, avec des champs et des valeurs
+// contrôlés. Sans Cloud Functions, certaines vérifications ne peuvent
+// PAS être faites de façon sûre : elles sont marquées "LIMITE SPARK".
+//
+// Admin : un document admins/{uid} créé À LA MAIN dans la console
+// Firebase donne les droits d'administration à ce compte.
+// =====================================================================
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // --- Fonctions utilitaires ---
-    function estConnecte() {
+    // ---------- Fonctions utilitaires ----------
+    function connecte() {
       return request.auth != null;
     }
 
-    function estProprietaire(userId) {
-      return estConnecte() && request.auth.uid == userId;
+    function estProprietaire(uid) {
+      return connecte() && request.auth.uid == uid;
     }
 
-    // L'admin est identifié par un custom claim défini côté serveur
-    // (jamais par un champ Firestore modifiable par le client)
     function estAdmin() {
-      return estConnecte() && request.auth.token.admin == true;
+      return connecte() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid));
     }
 
-    function estLivreurValide(userId) {
-      return exists(/databases/$(database)/documents/users/$(userId)) &&
-        get(/databases/$(database)/documents/users/$(userId)).data.role == 'livreur' &&
-        get(/databases/$(database)/documents/users/$(userId)).data.statutCandidature == 'valide';
+    // Noms des champs réellement modifiés par la requête.
+    function champsModifies() {
+      return request.resource.data.diff(resource.data).affectedKeys();
     }
 
-    // --- Utilisateurs ---
-    match /users/{userId} {
-      // Chacun peut lire son propre profil complet
-      allow read: if estProprietaire(userId) || estAdmin();
-
-      // Lecture limitée du profil public d'un livreur par un client
-      // (nom, note, photo — jamais les documents d'identité)
-      allow get: if estConnecte();
-
-      // Création uniquement de son propre compte, à l'inscription
-      allow create: if estProprietaire(userId);
-
-      // Modification : jamais du champ role ou statutCandidature côté client
-      // (ces champs ne changent que via une Cloud Function déclenchée par l'admin)
-      allow update: if estProprietaire(userId) &&
-        !request.resource.data.diff(resource.data).affectedKeys()
-          .hasAny(['role', 'statutCandidature', 'solde', 'estAdmin']);
-
-      allow update: if estAdmin();
-      allow delete: if estAdmin();
+    function texte(valeur, min, max) {
+      return valeur is string && valeur.size() >= min && valeur.size() <= max;
     }
 
-    // --- Candidatures livreurs (documents sensibles : CNI, permis) ---
-    match /candidatures/{candidatureId} {
-      allow create: if estConnecte() && request.resource.data.userId == request.auth.uid;
-      allow read: if estAdmin() ||
-        (estConnecte() && resource.data.userId == request.auth.uid);
-      // Seul l'admin peut changer le statut d'une candidature
-      allow update: if estAdmin();
-      allow delete: if estAdmin();
+    function telephoneValide(valeur) {
+      return valeur is string && valeur.matches('^[0-9]{10}$');
     }
 
-    // --- Missions ---
+    function pointValide(p) {
+      return p is map
+        && p.keys().hasOnly(['adresse', 'lat', 'lng', 'repere'])
+        && p.keys().hasAll(['adresse', 'lat', 'lng'])
+        && texte(p.adresse, 3, 200)
+        && p.lat is number && p.lat >= -90 && p.lat <= 90
+        && p.lng is number && p.lng >= -180 && p.lng <= 180
+        && (!('repere' in p.keys()) || texte(p.repere, 0, 200));
+    }
+
+    function livreurValide(uidLivreur) {
+      return exists(/databases/$(database)/documents/profilsLivreurs/$(uidLivreur))
+        && get(/databases/$(database)/documents/profilsLivreurs/$(uidLivreur)).data.valide == true;
+    }
+
+    // ---------- Administrateurs ----------
+    match /admins/{uid} {
+      allow get: if estProprietaire(uid);
+      allow list, write: if false;
+    }
+
+    // ---------- Réglages (tarifs, commission) ----------
+    match /config/{doc} {
+      allow read: if connecte();
+      allow write: if estAdmin();
+    }
+
+    // ---------- Profils privés ----------
+    match /utilisateurs/{uid} {
+      allow get: if estProprietaire(uid) || estAdmin();
+      allow list: if estAdmin();
+
+      allow create: if estProprietaire(uid)
+        && request.resource.data.keys().hasOnly(['nom', 'telephone', 'email', 'creeLe'])
+        && request.resource.data.keys().hasAll(['nom', 'telephone', 'email', 'creeLe'])
+        && texte(request.resource.data.nom, 2, 80)
+        && telephoneValide(request.resource.data.telephone)
+        && request.resource.data.email == request.auth.token.email
+        && request.resource.data.creeLe == request.time;
+
+      allow update: if (estProprietaire(uid)
+        && champsModifies().hasOnly(['nom', 'telephone', 'photoUrl', 'role', 'statutCandidature'])
+        && texte(request.resource.data.nom, 2, 80)
+        && telephoneValide(request.resource.data.telephone)
+        // Le rôle se choisit UNE fois (client ou livreur), jamais modifiable ensuite.
+        && (!('role' in champsModifies())
+            || (resource.data.get('role', null) == null
+                && request.resource.data.role in ['client', 'livreur']))
+        // Un livreur peut seulement soumettre (ou re-soumettre) sa candidature.
+        && (!('statutCandidature' in champsModifies())
+            || (request.resource.data.role == 'livreur'
+                && request.resource.data.statutCandidature == 'en_attente'
+                && resource.data.get('statutCandidature', 'aucune') in ['aucune', 'refuse'])))
+        || estAdmin();
+
+      allow delete: if false;
+
+      match /adresses/{id} {
+        allow read, write: if estProprietaire(uid);
+      }
+      match /destinatairesFavoris/{id} {
+        allow read, write: if estProprietaire(uid);
+      }
+      // Jamais de numéro de carte complet : seulement opérateur + 4 derniers chiffres.
+      match /moyensPaiement/{id} {
+        allow read, write: if estProprietaire(uid);
+      }
+      match /notifications/{id} {
+        allow read: if estProprietaire(uid);
+        allow update: if estProprietaire(uid) && champsModifies().hasOnly(['lu']);
+        allow create, delete: if false;
+      }
+    }
+
+    // ---------- Profil public des livreurs ----------
+    // Ne contient JAMAIS téléphone, e-mail ni position en direct.
+    match /profilsLivreurs/{uid} {
+      allow read: if connecte();
+
+      allow create: if estProprietaire(uid)
+        && get(/databases/$(database)/documents/utilisateurs/$(uid)).data.get('role', null) == 'livreur'
+        && request.resource.data.keys().hasOnly(['nom', 'photoUrl', 'vehicule', 'zones', 'disponible', 'note', 'nombreLivraisons', 'valide'])
+        && request.resource.data.keys().hasAll(['nom', 'disponible', 'note', 'nombreLivraisons', 'valide'])
+        && texte(request.resource.data.nom, 2, 80)
+        && request.resource.data.disponible == false
+        && request.resource.data.note == 0
+        && request.resource.data.nombreLivraisons == 0
+        && request.resource.data.valide == false;
+
+      // note, nombreLivraisons et valide : admin seulement.
+      allow update: if (estProprietaire(uid)
+        && champsModifies().hasOnly(['nom', 'photoUrl', 'vehicule', 'zones', 'disponible'])
+        && texte(request.resource.data.nom, 2, 80)
+        && (request.resource.data.disponible == false || resource.data.valide == true))
+        || estAdmin();
+
+      allow delete: if false;
+    }
+
+    // ---------- Candidatures de livreurs ----------
+    match /candidatures/{uid} {
+      allow read: if estProprietaire(uid) || estAdmin();
+      allow create, update: if (estProprietaire(uid)
+        && request.resource.data.keys().hasOnly(['vehicule', 'documents', 'zones', 'soumisLe'])
+        && request.resource.data.documents is map
+        && get(/databases/$(database)/documents/utilisateurs/$(uid)).data.get('role', null) == 'livreur'
+        && get(/databases/$(database)/documents/utilisateurs/$(uid)).data.get('statutCandidature', 'aucune') in ['aucune', 'refuse'])
+        || estAdmin();
+      allow delete: if false;
+    }
+
+    // ---------- Missions ----------
     match /missions/{missionId} {
-      // Le client créateur et le livreur assigné peuvent lire la mission
-      allow read: if estAdmin() ||
-        (estConnecte() && (
-          resource.data.clientId == request.auth.uid ||
-          resource.data.livreurId == request.auth.uid
-        ));
+      allow read: if connecte()
+        && (resource.data.clientId == request.auth.uid
+            || resource.data.livreurId == request.auth.uid
+            || estAdmin());
 
-      // Création uniquement par un client connecté, pour lui-même
-      allow create: if estConnecte() &&
-        request.resource.data.clientId == request.auth.uid &&
-        request.resource.data.statut == 'en_attente_choix';
+      allow create: if connecte()
+        && request.resource.data.keys().hasOnly(['clientId', 'clientNom', 'livreurId', 'statut', 'depart', 'arrivee', 'description', 'destinataire', 'payeur', 'montant', 'distanceKm', 'creeLe', 'majLe'])
+        && request.resource.data.keys().hasAll(['clientId', 'livreurId', 'statut', 'depart', 'arrivee', 'description', 'destinataire', 'montant', 'creeLe', 'majLe'])
+        && request.resource.data.clientId == request.auth.uid
+        && (!('clientNom' in request.resource.data.keys()) || texte(request.resource.data.clientNom, 2, 80))
+        && request.resource.data.statut == 'proposee'
+        && request.resource.data.livreurId is string
+        && request.resource.data.livreurId != request.auth.uid
+        && livreurValide(request.resource.data.livreurId)
+        && pointValide(request.resource.data.depart)
+        && pointValide(request.resource.data.arrivee)
+        && texte(request.resource.data.description, 0, 300)
+        && request.resource.data.destinataire is map
+        && request.resource.data.destinataire.keys().hasOnly(['type', 'nom', 'telephone'])
+        && request.resource.data.destinataire.type in ['moi', 'autre']
+        // Qui paie : le destinataire seulement si c'est une autre personne.
+        && (!('payeur' in request.resource.data.keys())
+            || request.resource.data.payeur == 'expediteur'
+            || (request.resource.data.payeur == 'destinataire'
+                && request.resource.data.destinataire.type == 'autre'))
+        && request.resource.data.montant is int
+        && request.resource.data.montant >= 500
+        && request.resource.data.montant <= 200000
+        // Prix minimum et distance maximale réglés dans l'admin.
+        && (!exists(/databases/$(database)/documents/config/tarifs)
+            || (request.resource.data.montant >= get(/databases/$(database)/documents/config/tarifs).data.get('base', 500)
+                && request.resource.data.get('distanceKm', 0) <= get(/databases/$(database)/documents/config/tarifs).data.get('distanceMaxKm', 1000)))
+        && request.resource.data.creeLe == request.time
+        && request.resource.data.majLe == request.time
+        // Toute nouvelle mission doit avoir son code de remise secret.
+        && existsAfter(/databases/$(database)/documents/missions/$(missionId)/prive/remise);
 
-      // Mise à jour de statut : transitions strictement encadrées.
-      // Un livreur ne peut passer une mission à 'acceptee' que si elle
-      // lui était proposée, et ne peut jamais modifier le tarif ou le client.
-      allow update: if estAdmin() || (
-        estConnecte() &&
-        !request.resource.data.diff(resource.data).affectedKeys()
-          .hasAny(['clientId', 'tarif', 'commission']) &&
-        (
-          resource.data.clientId == request.auth.uid ||
-          resource.data.livreurId == request.auth.uid ||
-          (request.resource.data.livreurId == request.auth.uid &&
-           resource.data.statut == 'proposee')
-        )
+      allow update: if connecte() && (
+        // Le client annule, ou marque la proposition comme expirée.
+        (resource.data.clientId == request.auth.uid
+          && champsModifies().hasOnly(['statut', 'majLe'])
+          && resource.data.statut in ['proposee', 'acceptee']
+          && request.resource.data.statut in ['annulee', 'expiree']
+          && request.resource.data.majLe == request.time)
+        // Le client repropose la mission à un autre livreur.
+        || (resource.data.clientId == request.auth.uid
+          && champsModifies().hasOnly(['livreurId', 'statut', 'majLe'])
+          && resource.data.statut in ['refusee', 'expiree']
+          && request.resource.data.statut == 'proposee'
+          && request.resource.data.livreurId != request.auth.uid
+          && livreurValide(request.resource.data.livreurId)
+          && request.resource.data.majLe == request.time)
+        // Le client active le lien de suivi public (une seule fois).
+        || (resource.data.clientId == request.auth.uid
+          && champsModifies().hasOnly(['suiviToken'])
+          && !('suiviToken' in resource.data.keys())
+          && request.resource.data.suiviToken is string
+          && existsAfter(/databases/$(database)/documents/suivisPublics/$(request.resource.data.suiviToken)))
+        // Le livreur accepte, refuse, ou récupère le colis.
+        || (resource.data.livreurId == request.auth.uid
+          && champsModifies().hasOnly(['statut', 'majLe'])
+          && request.resource.data.majLe == request.time
+          && ((resource.data.statut == 'proposee' && request.resource.data.statut in ['acceptee', 'refusee'])
+              || (resource.data.statut == 'acceptee' && request.resource.data.statut == 'colis_recupere')))
+        // Remise : le livreur doit donner le BON code (vérifié ici, côté serveur).
+        // S'il a encaissé (destinataire payeur), il marque la mission payée.
+        || (resource.data.livreurId == request.auth.uid
+          && resource.data.statut == 'colis_recupere'
+          && request.resource.data.statut == 'livree'
+          && champsModifies().hasOnly(['statut', 'majLe', 'codeSaisi', 'paye', 'payeLe'])
+          && request.resource.data.majLe == request.time
+          && (!('paye' in champsModifies())
+              || (resource.data.get('payeur', 'expediteur') == 'destinataire'
+                  && request.resource.data.paye == true
+                  && request.resource.data.payeLe == request.time))
+          && (!exists(/databases/$(database)/documents/missions/$(missionId)/prive/remise)
+              || request.resource.data.codeSaisi == get(/databases/$(database)/documents/missions/$(missionId)/prive/remise).data.code))
+        // Le client paie dans l'app après la livraison (expéditeur payeur).
+        // LIMITE SPARK : paiement simulé. Avec Blaze, c'est le webhook de
+        // l'agrégateur (FedaPay/KKiaPay) qui marquera la mission payée.
+        || (resource.data.clientId == request.auth.uid
+          && resource.data.statut == 'livree'
+          && resource.data.get('payeur', 'expediteur') == 'expediteur'
+          && resource.data.get('paye', false) == false
+          && champsModifies().hasOnly(['paye', 'payeLe', 'majLe'])
+          && request.resource.data.paye == true
+          && request.resource.data.payeLe == request.time
+          && request.resource.data.majLe == request.time)
+        // Le livreur publie sa position pendant la mission.
+        || (resource.data.livreurId == request.auth.uid
+          && champsModifies().hasOnly(['positionLivreur', 'majLe'])
+          && resource.data.statut in ['acceptee', 'colis_recupere']
+          && request.resource.data.positionLivreur is map
+          && request.resource.data.positionLivreur.lat is number
+          && request.resource.data.positionLivreur.lng is number
+          && request.resource.data.majLe == request.time)
+      ) || estAdmin();
+
+      allow delete: if false;
+
+      // Code de remise : lisible par le client seulement, jamais par le livreur.
+      match /prive/{docId} {
+        allow get: if connecte()
+          && (resource.data.clientId == request.auth.uid || estAdmin());
+        allow list: if false;
+        allow create: if connecte()
+          && docId == 'remise'
+          && request.resource.data.keys().hasOnly(['code', 'clientId'])
+          && request.resource.data.clientId == request.auth.uid
+          && request.resource.data.code is string
+          && request.resource.data.code.matches('^[0-9]{6}$')
+          && getAfter(/databases/$(database)/documents/missions/$(missionId)).data.clientId == request.auth.uid;
+        allow update, delete: if false;
+      }
+    }
+
+    // ---------- Suivi public (page web du destinataire) ----------
+    match /suivisPublics/{token} {
+      // Lisible avec le lien pendant la livraison, puis 24 h après la
+      // dernière mise à jour. Impossible de lister.
+      allow get: if resource.data.statut in ['acceptee', 'colis_recupere']
+        || request.time < resource.data.majLe + duration.value(24, 'h');
+      allow list: if false;
+
+      allow create: if connecte()
+        && token.matches('^[A-Za-z0-9]{24}$')
+        && request.resource.data.keys().hasOnly(['missionId', 'clientId', 'livreurId', 'livreurNom', 'statut', 'payeur', 'montant', 'departAdresse', 'arriveeAdresse', 'arriveeLat', 'arriveeLng', 'positionLivreur', 'creeLe', 'majLe'])
+        && request.resource.data.missionId is string
+        && request.resource.data.clientId == request.auth.uid
+        && get(/databases/$(database)/documents/missions/$(request.resource.data.missionId)).data.clientId == request.auth.uid
+        && request.resource.data.livreurId == get(/databases/$(database)/documents/missions/$(request.resource.data.missionId)).data.livreurId
+        && get(/databases/$(database)/documents/missions/$(request.resource.data.missionId)).data.statut in ['acceptee', 'colis_recupere'];
+
+      allow update: if connecte() && (
+        (resource.data.livreurId == request.auth.uid
+          && champsModifies().hasOnly(['positionLivreur', 'statut', 'majLe']))
+        || (resource.data.clientId == request.auth.uid
+          && champsModifies().hasOnly(['statut', 'majLe']))
       );
 
-      allow delete: if estAdmin();
+      allow delete: if false;
     }
 
-    // --- Portefeuille / transactions financières ---
-    // JAMAIS modifiable directement par un client ou un livreur.
-    // Toute écriture passe par une Cloud Function (calcul de commission,
-    // crédit du solde, déclenchement d'un retrait Mobile Money).
-    match /transactions/{transactionId} {
-      allow read: if estAdmin() ||
-        (estConnecte() && resource.data.userId == request.auth.uid);
-      allow write: if false; // uniquement via Admin SDK côté serveur
+    // ---------- Avis (un seul par mission, non modifiable) ----------
+    // C'est celui qui REÇOIT le colis qui note :
+    // - destinataire "moi"   -> le client, dans l'app ;
+    // - destinataire "autre" -> le destinataire, depuis la page de suivi
+    //   (sans compte ; il prouve son droit avec le jeton du lien).
+    match /avis/{missionId} {
+      function mission() {
+        return get(/databases/$(database)/documents/missions/$(missionId)).data;
+      }
+      function avisValide() {
+        return mission().statut == 'livree'
+          && request.resource.data.livreurId == mission().livreurId
+          && request.resource.data.clientId == mission().clientId
+          && request.resource.data.note is int
+          && request.resource.data.note >= 1
+          && request.resource.data.note <= 5
+          && (!('commentaire' in request.resource.data.keys()) || texte(request.resource.data.commentaire, 0, 300))
+          && request.resource.data.creeLe == request.time;
+      }
+
+      allow read: if connecte()
+        && (resource.data.clientId == request.auth.uid
+            || resource.data.livreurId == request.auth.uid
+            || estAdmin());
+
+      allow create: if (
+          // Le client a reçu le colis lui-même.
+          connecte()
+          && request.resource.data.keys().hasOnly(['clientId', 'livreurId', 'note', 'commentaire', 'creeLe'])
+          && request.resource.data.keys().hasAll(['clientId', 'livreurId', 'note', 'creeLe'])
+          && request.resource.data.clientId == request.auth.uid
+          && mission().destinataire.type == 'moi'
+          && avisValide()
+        ) || (
+          // Le destinataire note depuis son lien de suivi.
+          request.resource.data.keys().hasOnly(['clientId', 'livreurId', 'note', 'commentaire', 'creeLe', 'jeton', 'source'])
+          && request.resource.data.keys().hasAll(['clientId', 'livreurId', 'note', 'creeLe', 'jeton', 'source'])
+          && request.resource.data.source == 'destinataire'
+          && mission().destinataire.type == 'autre'
+          && request.resource.data.jeton is string
+          && request.resource.data.jeton == mission().get('suiviToken', '')
+          && avisValide()
+        );
+
+      allow update, delete: if false;
     }
 
-    // --- Positions en temps réel (données sensibles) ---
-    match /positions/{missionId} {
-      allow read: if estConnecte() && (
-        get(/databases/$(database)/documents/missions/$(missionId)).data.clientId == request.auth.uid ||
-        get(/databases/$(database)/documents/missions/$(missionId)).data.livreurId == request.auth.uid ||
-        estAdmin()
-      );
-      allow write: if estConnecte() &&
-        get(/databases/$(database)/documents/missions/$(missionId)).data.livreurId == request.auth.uid;
+    // ---------- Signalements ----------
+    match /signalements/{id} {
+      allow read: if connecte() && (resource.data.uid == request.auth.uid || estAdmin());
+      allow create: if connecte()
+        && request.resource.data.keys().hasOnly(['uid', 'missionId', 'motif', 'details', 'statut', 'creeLe'])
+        && request.resource.data.keys().hasAll(['uid', 'motif', 'statut', 'creeLe'])
+        && request.resource.data.uid == request.auth.uid
+        && texte(request.resource.data.motif, 3, 80)
+        && (!('details' in request.resource.data.keys()) || texte(request.resource.data.details, 0, 300))
+        && request.resource.data.statut == 'ouvert'
+        && request.resource.data.creeLe == request.time;
+      allow update: if estAdmin();
+      allow delete: if false;
     }
 
-    // --- Évaluations ---
-    match /evaluations/{evalId} {
-      allow read: if estConnecte();
-      allow create: if estConnecte() && request.resource.data.auteurId == request.auth.uid;
-      allow update, delete: if estAdmin();
-    }
+    // ---------- Argent : lecture seule pour l'utilisateur ----------
+    // Les soldes, transactions et retraits seront gérés uniquement par
+    // Cloud Functions (plan Blaze).
+    match /portefeuilles/{uid} {
+      allow read: if estProprietaire(uid) || estAdmin();
+      allow write: if false;
 
-    // Par défaut, tout le reste est refusé (comportement natif de Firestore
-    // en l'absence de règle correspondante — rappel volontaire ici).
+      match /transactions/{id} {
+        allow read: if estProprietaire(uid) || estAdmin();
+        allow write: if false;
+      }
+    }
+    match /retraits/{id} {
+      allow read: if connecte() && (resource.data.uid == request.auth.uid || estAdmin());
+      allow write: if false;
+    }
   }
 }

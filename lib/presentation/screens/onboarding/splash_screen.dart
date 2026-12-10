@@ -1,16 +1,16 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../../../core/theme/app_colors.dart';
 
-/// Écran de démarrage animé (logo + nom), puis redirection.
-///
-/// TODO une fois Firebase branché : pendant ce délai, lire l'état
-/// d'authentification et le drapeau "onboarding déjà vu"
-/// (shared_preferences), puis rediriger vers :
-///   - /onboarding   (première ouverture)
-///   - /connexion    (déconnecté)
-///   - /client/accueil ou /livreur/accueil (connecté selon le rôle)
+/// Clé locale : l'onboarding a déjà été vu sur ce téléphone.
+const cleOnboardingVu = 'onboarding_vu';
+
+/// Écran de démarrage animé.
+/// - Compte connecté : le routeur (auth_redirect.dart) l'envoie seul vers
+///   son accueil dès que le profil est chargé.
+/// - Déconnecté : /onboarding au premier lancement, sinon /connexion.
 class SplashScreen extends StatefulWidget {
   const SplashScreen({super.key});
 
@@ -37,9 +37,21 @@ class _SplashScreenState extends State<SplashScreen>
     _opacite = CurvedAnimation(
         parent: _controller,
         curve: const Interval(0, 0.6, curve: Curves.easeOut));
-    _timer = Timer(const Duration(milliseconds: 2200), () {
-      if (mounted) context.go('/onboarding');
-    });
+    _timer = Timer(const Duration(milliseconds: 2200), _continuer);
+  }
+
+  Future<void> _continuer() async {
+    var dejaVu = false;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      dejaVu = prefs.getBool(cleOnboardingVu) ?? false;
+    } catch (_) {
+      dejaVu = false;
+    }
+    if (!mounted) return;
+    // Si le compte est connecté, le routeur remplace cette destination
+    // par l'accueil du bon rôle.
+    context.go(dejaVu ? '/connexion' : '/onboarding');
   }
 
   @override
