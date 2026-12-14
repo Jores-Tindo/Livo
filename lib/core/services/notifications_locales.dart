@@ -31,6 +31,8 @@ class NotificationsLocales {
   StreamSubscription<List<Mission>>? _client;
   StreamSubscription<List<Avis>>? _avis;
   Set<String>? _idsAvis;
+  // missionId -> écoute du paiement « démo » fait sur la page web de suivi.
+  final Map<String, StreamSubscription<bool>> _paiementsWeb = {};
 
   // null = premier chargement : on mémorise sans notifier.
   Map<String, Mission>? _missionsLivreur;
@@ -68,6 +70,10 @@ class NotificationsLocales {
     _avis?.cancel();
     _avis = null;
     _idsAvis = null;
+    for (final s in _paiementsWeb.values) {
+      s.cancel();
+    }
+    _paiementsWeb.clear();
     _livreur = null;
     _client = null;
     _missionsLivreur = null;
@@ -80,6 +86,7 @@ class NotificationsLocales {
     _livreur = _repo.missionsLivreur(u.uid).listen((liste) {
       final avant = _missionsLivreur;
       _missionsLivreur = {for (final m in liste) m.id: m};
+      _surveillerPaiementsWeb(liste);
       if (avant == null) return;
       for (final m in liste) {
         for (final e in _evenementsLivreur(avant[m.id], m)) {
@@ -121,6 +128,42 @@ class NotificationsLocales {
         ));
       }
     }, onError: (_) {});
+  }
+
+  /// Prévient le livreur quand le destinataire « paie » depuis la page web.
+  /// DÉMO : aucun argent n'est débité, et ce signal n'est pas une preuve de
+  /// paiement. Il disparaîtra avec le vrai paiement (webhook, plan Blaze).
+  void _surveillerPaiementsWeb(List<Mission> liste) {
+    final actives = <String, Mission>{
+      for (final m in liste)
+        if (m.payeParDestinataire &&
+            (m.statut == 'acceptee' || m.statut == 'colis_recupere'))
+          m.id: m,
+    };
+
+    // Mission terminée ou annulée : on arrête d'écouter.
+    for (final id in _paiementsWeb.keys.toList()) {
+      if (!actives.containsKey(id)) _paiementsWeb.remove(id)?.cancel();
+    }
+
+    for (final m in actives.values) {
+      if (_paiementsWeb.containsKey(m.id)) continue;
+      bool? precedent; // première valeur = état de départ, sans notification
+      _paiementsWeb[m.id] = _repo.paiementWebDemo(m.id).listen((paye) {
+        final avant = precedent;
+        precedent = paye;
+        if (avant == null || avant || !paye) return;
+        _signaler(_Evenement(
+          missionId: m.id,
+          categorie: 'Paiement',
+          titre: 'Paiement du destinataire (démo)',
+          texte:
+              'Le destinataire a payé ${fcfa(m.montant)} sur son lien de suivi. Simulation : aucun argent reçu.',
+          couleur: AppColors.info,
+          icone: Icons.payments_rounded,
+        ));
+      }, onError: (_) {});
+    }
   }
 
   List<_Evenement> _evenementsLivreur(Mission? ancien, Mission m) {

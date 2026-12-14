@@ -339,16 +339,59 @@ class MissionRepository {
     return List.generate(24, (_) => c[r.nextInt(c.length)]).join();
   }
 
-  /// Retourne le jeton du lien de suivi public (le crée au premier appel).
+  /// Clé du lien : 12 chiffres, générée avec un aléatoire sûr.
+  /// Les 6 premiers chiffres chiffrent le code de remise (masque jetable) ;
+  /// la clé entière prouve que l'avis vient du destinataire.
+  String _genererCle() {
+    final r = Random.secure();
+    return List.generate(12, (_) => r.nextInt(10)).join();
+  }
+
+  /// Chiffre le code de remise : chaque chiffre + le chiffre de la clé, modulo 10.
+  /// Sans la clé (jamais lisible par le livreur), le résultat ne dit rien du
+  /// code. La page web fait l'opération inverse (suivi.html).
+  String _chiffrerCode(String code, String cle) {
+    final chiffres =
+        List.generate(6, (i) => (int.parse(code[i]) + int.parse(cle[i])) % 10);
+    return chiffres.join();
+  }
+
+  /// Retourne « jeton#cle » (le crée au premier appel). À placer après
+  /// /suivi/ dans le lien envoyé au destinataire : le jeton ouvre la page,
+  /// la clé (après le #) permet d'y lire le code de remise. La partie après
+  /// le # n'est jamais envoyée au serveur.
   Future<String> lienSuivi(String missionId) async {
-    final snap = await _missions.doc(missionId).get();
+    final ref = _missions.doc(missionId);
+    final snap = await ref.get();
     final d = snap.data();
     if (d == null) throw StateError('Mission introuvable');
 
+    final priveSuivi = ref.collection('prive').doc('suivi');
+    final remise = await ref.collection('prive').doc('remise').get();
+    final code = remise.data()?['code'] as String?;
+    if (code == null || !RegExp(r'^\d{6}$').hasMatch(code)) {
+      throw StateError('Code de remise introuvable');
+    }
+
     final existant = d['suiviToken'] as String?;
-    if (existant != null) {
+    final cleExistante = (await priveSuivi.get()).data()?['cle'] as String?;
+
+    if (existant != null && cleExistante != null) {
       _jetons[missionId] = existant;
-      return existant;
+      return '$existant#$cleExistante';
+    }
+
+    // Lien créé avant le chiffrement : on ajoute la clé et le code chiffré.
+    if (existant != null) {
+      final cle = _genererCle();
+      final lot = _db.batch();
+      lot.set(priveSuivi, {'cle': cle, 'clientId': d['clientId']});
+      lot.update(_suivis.doc(existant), {
+        'codeChiffre': _chiffrerCode(code, cle),
+      });
+      await lot.commit();
+      _jetons[missionId] = existant;
+      return '$existant#$cle';
     }
 
     final depart = (d['depart'] as Map?) ?? {};
@@ -364,8 +407,11 @@ class MissionRepository {
     } catch (_) {}
 
     final jeton = _genererJeton();
+    final cle = _genererCle();
     final lot = _db.batch();
+    lot.set(priveSuivi, {'cle': cle, 'clientId': d['clientId']});
     lot.set(_suivis.doc(jeton), {
+      'codeChiffre': _chiffrerCode(code, cle),
       'missionId': missionId,
       'clientId': d['clientId'],
       'livreurId': d['livreurId'],
@@ -384,7 +430,26 @@ class MissionRepository {
     lot.update(_missions.doc(missionId), {'suiviToken': jeton});
     await lot.commit();
     _jetons[missionId] = jeton;
-    return jeton;
+    return '$jeton#$cle';
+  }
+
+  /// Vrai dès que le destinataire a « payé » depuis la page web de suivi.
+  /// DÉMO : ce drapeau n'est pas une preuve de paiement (n'importe qui ayant
+  /// le lien peut l'écrire). Il sert à prévenir le livreur. Avec Blaze, il
+  /// sera remplacé par la confirmation du webhook de l'agrégateur.
+  Stream<bool> paiementWebDemo(String missionId) {
+    if (missionId.isEmpty) return Stream.value(false);
+    return _missions
+        .doc(missionId)
+        .snapshots()
+        .map((d) => d.data()?['suiviToken'] as String?)
+        .distinct()
+        .asyncExpand((jeton) => jeton == null
+            ? Stream.value(false)
+            : _suivis
+                .doc(jeton)
+                .snapshots()
+                .map((s) => s.data()?['paiementDemoLe'] != null));
   }
 
   /// Jeton de suivi d'une mission, s'il existe. Lit d'abord le cache local

@@ -134,8 +134,6 @@ class _SuiviLivraisonScreenState extends ConsumerState<SuiviLivraisonScreen> {
         .watch(ficheLivreurParIdProvider(m.livreurId))
         .maybeWhen(data: (f) => f, orElse: () => null);
     final nom = fiche?.nom ?? 'Ton livreur';
-    final depart = LatLng(m.departLat, m.departLng);
-    final arrivee = LatLng(m.arriveeLat, m.arriveeLng);
     final livreur = _positionLivreur(m);
     final livre = m.statut == 'livree';
     final annule = m.statut == 'annulee';
@@ -428,29 +426,6 @@ class _SuiviLivraisonScreenState extends ConsumerState<SuiviLivraisonScreen> {
           ),
         ),
       ],
-    );
-  }
-}
-
-class _Pastille extends StatelessWidget {
-  final Color couleur;
-  final IconData icone;
-  final bool grand;
-  const _Pastille(
-      {required this.couleur, required this.icone, this.grand = false});
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      decoration: BoxDecoration(
-        color: couleur,
-        shape: BoxShape.circle,
-        border: Border.all(color: Colors.white, width: 3),
-        boxShadow: [
-          BoxShadow(color: Colors.black.withValues(alpha: 0.25), blurRadius: 8),
-        ],
-      ),
-      child: Icon(icone, color: Colors.white, size: grand ? 22 : 16),
     );
   }
 }

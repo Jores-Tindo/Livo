@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -26,7 +27,14 @@ class _ConfirmationLivraisonScreenState
   static const _longueur = 6;
   static const _essaisMax = 5;
 
+  /// DÉMO : coche « J'ai encaissé » dès que le destinataire « paie » sur la
+  /// page web de suivi. Ce signal n'est pas une preuve de paiement : mettre
+  /// false au lancement, jusqu'au vrai paiement Mobile Money (webhook, Blaze).
+  static const _paiementWebAutomatique = true;
+
   final _codeController = TextEditingController();
+  StreamSubscription<bool>? _abonnementPaiement;
+  bool _paiementWebDetecte = false;
   final _focus = FocusNode();
   bool _modeScan = false;
   bool _verification = false;
@@ -36,14 +44,38 @@ class _ConfirmationLivraisonScreenState
   MobileScannerController? _scanner;
   bool _scanTraite = false;
 
+  /// Rouvre le clavier. Quand le clavier est fermé avec le bouton retour, le
+  /// champ garde le focus : requestFocus() ne fait alors plus rien. On retire
+  /// donc le focus puis on le redonne, et on redemande explicitement le clavier.
+  void _ouvrirClavier() {
+    if (!mounted) return;
+    if (_focus.hasFocus) _focus.unfocus();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _focus.requestFocus();
+      SystemChannels.textInput.invokeMethod('TextInput.show');
+    });
+  }
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) => _focus.requestFocus());
+    _abonnementPaiement = ref
+        .read(missionRepositoryProvider)
+        .paiementWebDemo(widget.missionId)
+        .listen((paye) {
+      if (!mounted || !paye || _paiementWebDetecte) return;
+      setState(() {
+        _paiementWebDetecte = true;
+        if (_paiementWebAutomatique) _encaisse = true;
+      });
+    }, onError: (_) {});
   }
 
   @override
   void dispose() {
+    _abonnementPaiement?.cancel();
     _codeController.dispose();
     _focus.dispose();
     _scanner?.dispose();
@@ -173,7 +205,7 @@ class _ConfirmationLivraisonScreenState
                         onTap: () {
                           setState(() => _modeScan = false);
                           _arreterScan();
-                          _focus.requestFocus();
+                          _ouvrirClavier();
                         },
                       ),
                     ),
@@ -255,6 +287,7 @@ class _ConfirmationLivraisonScreenState
           _BandeauEncaissement(
             missionId: widget.missionId,
             encaisse: _encaisse,
+            paiementWeb: _paiementWebDetecte,
             onChanged: (v) => setState(() => _encaisse = v),
           ),
           const SizedBox(height: 20),
@@ -268,7 +301,7 @@ class _ConfirmationLivraisonScreenState
             alignment: Alignment.center,
             children: [
               GestureDetector(
-                onTap: () => _focus.requestFocus(),
+                onTap: _ouvrirClavier,
                 child: AnimatedBuilder(
                   animation: _codeController,
                   builder: (context, _) {
@@ -441,11 +474,13 @@ class _PeintreViseur extends CustomPainter {
 class _BandeauEncaissement extends ConsumerWidget {
   final String missionId;
   final bool encaisse;
+  final bool paiementWeb;
   final ValueChanged<bool> onChanged;
 
   const _BandeauEncaissement({
     required this.missionId,
     required this.encaisse,
+    required this.paiementWeb,
     required this.onChanged,
   });
 
@@ -485,6 +520,23 @@ class _BandeauEncaissement extends ConsumerWidget {
                 : 'Payé par l\'expéditeur dans l\'app après la remise. N\'encaisse rien.',
             style: const TextStyle(fontSize: 13),
           ),
+          if (aEncaisser && paiementWeb) ...[
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                const Icon(Icons.check_circle_rounded,
+                    size: 18, color: AppColors.success),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    'Paiement détecté sur le lien de suivi (démo : aucun argent débité).',
+                    style: const TextStyle(
+                        fontSize: 12.5, fontWeight: FontWeight.w600),
+                  ),
+                ),
+              ],
+            ),
+          ],
           if (aEncaisser)
             CheckboxListTile(
               contentPadding: EdgeInsets.zero,

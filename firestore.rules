@@ -254,18 +254,31 @@ service cloud.firestore {
 
       allow delete: if false;
 
-      // Code de remise : lisible par le client seulement, jamais par le livreur.
+      // Secrets de la mission : lisibles par le client seulement, jamais par
+      // le livreur.
+      // - remise : code de remise à 6 chiffres ;
+      // - suivi  : clé à 12 chiffres placée après le # du lien de suivi.
+      //   Elle chiffre le code publié sur la page web et prouve que l'avis
+      //   vient bien du destinataire (le livreur connaît le jeton du lien,
+      //   mais jamais cette clé).
       match /prive/{docId} {
         allow get: if connecte()
-          && (resource.data.clientId == request.auth.uid || estAdmin());
+          && (get(/databases/$(database)/documents/missions/$(missionId)).data.clientId == request.auth.uid
+              || estAdmin());
         allow list: if false;
         allow create: if connecte()
-          && docId == 'remise'
-          && request.resource.data.keys().hasOnly(['code', 'clientId'])
           && request.resource.data.clientId == request.auth.uid
-          && request.resource.data.code is string
-          && request.resource.data.code.matches('^[0-9]{6}$')
-          && getAfter(/databases/$(database)/documents/missions/$(missionId)).data.clientId == request.auth.uid;
+          && getAfter(/databases/$(database)/documents/missions/$(missionId)).data.clientId == request.auth.uid
+          && (
+            (docId == 'remise'
+              && request.resource.data.keys().hasOnly(['code', 'clientId'])
+              && request.resource.data.code is string
+              && request.resource.data.code.matches('^[0-9]{6}$'))
+            || (docId == 'suivi'
+              && request.resource.data.keys().hasOnly(['cle', 'clientId'])
+              && request.resource.data.cle is string
+              && request.resource.data.cle.matches('^[0-9]{12}$'))
+          );
         allow update, delete: if false;
       }
     }
@@ -278,21 +291,42 @@ service cloud.firestore {
         || request.time < resource.data.majLe + duration.value(24, 'h');
       allow list: if false;
 
+      // codeChiffre : code de remise chiffré avec la clé du lien (voir
+      // missions/{id}/prive/suivi). Sans cette clé, le livreur, qui connaît
+      // le jeton, ne peut pas retrouver le code.
       allow create: if connecte()
         && token.matches('^[A-Za-z0-9]{24}$')
-        && request.resource.data.keys().hasOnly(['missionId', 'clientId', 'livreurId', 'livreurNom', 'statut', 'payeur', 'montant', 'departAdresse', 'arriveeAdresse', 'arriveeLat', 'arriveeLng', 'positionLivreur', 'creeLe', 'majLe'])
+        && request.resource.data.keys().hasOnly(['missionId', 'clientId', 'livreurId', 'livreurNom', 'statut', 'payeur', 'montant', 'departAdresse', 'arriveeAdresse', 'arriveeLat', 'arriveeLng', 'positionLivreur', 'codeChiffre', 'creeLe', 'majLe'])
+        && request.resource.data.codeChiffre is string
+        && request.resource.data.codeChiffre.matches('^[0-9]{6}$')
         && request.resource.data.missionId is string
         && request.resource.data.clientId == request.auth.uid
         && get(/databases/$(database)/documents/missions/$(request.resource.data.missionId)).data.clientId == request.auth.uid
         && request.resource.data.livreurId == get(/databases/$(database)/documents/missions/$(request.resource.data.missionId)).data.livreurId
         && get(/databases/$(database)/documents/missions/$(request.resource.data.missionId)).data.statut in ['acceptee', 'colis_recupere'];
 
-      allow update: if connecte() && (
+      allow update: if (connecte() && (
         (resource.data.livreurId == request.auth.uid
           && champsModifies().hasOnly(['positionLivreur', 'statut', 'majLe']))
         || (resource.data.clientId == request.auth.uid
           && champsModifies().hasOnly(['statut', 'majLe']))
-      );
+        // Lien créé avant le chiffrement : le client ajoute le code chiffré (une fois).
+        || (resource.data.clientId == request.auth.uid
+          && champsModifies().hasOnly(['codeChiffre'])
+          && !('codeChiffre' in resource.data.keys())
+          && request.resource.data.codeChiffre.matches('^[0-9]{6}$'))
+      ))
+      // DÉMO : le destinataire "paie" depuis la page web (aucun argent débité).
+      // Seul un drapeau est écrit, une fois, pour prévenir le livreur.
+      // LIMITE SPARK : n'importe qui ayant le lien peut l'écrire. Ce n'est pas
+      // une preuve de paiement : avec Blaze, seul le webhook de l'agrégateur
+      // (FedaPay/KKiaPay) pourra le faire.
+      || (resource.data.get('payeur', 'expediteur') == 'destinataire'
+          && resource.data.statut in ['acceptee', 'colis_recupere']
+          && champsModifies().hasOnly(['paiementDemoLe', 'paiementDemoOperateur'])
+          && !('paiementDemoLe' in resource.data.keys())
+          && request.resource.data.paiementDemoLe == request.time
+          && request.resource.data.paiementDemoOperateur in ['mtn', 'moov']);
 
       allow delete: if false;
     }
@@ -331,13 +365,18 @@ service cloud.firestore {
           && mission().destinataire.type == 'moi'
           && avisValide()
         ) || (
-          // Le destinataire note depuis son lien de suivi.
-          request.resource.data.keys().hasOnly(['clientId', 'livreurId', 'note', 'commentaire', 'creeLe', 'jeton', 'source'])
-          && request.resource.data.keys().hasAll(['clientId', 'livreurId', 'note', 'creeLe', 'jeton', 'source'])
+          // Le destinataire note depuis son lien de suivi. Le jeton seul ne
+          // suffit pas (le livreur le connaît) : il faut aussi la clé du
+          // lien, placée après le # et connue du client et du destinataire.
+          request.resource.data.keys().hasOnly(['clientId', 'livreurId', 'note', 'commentaire', 'creeLe', 'jeton', 'cle', 'source'])
+          && request.resource.data.keys().hasAll(['clientId', 'livreurId', 'note', 'creeLe', 'jeton', 'cle', 'source'])
           && request.resource.data.source == 'destinataire'
           && mission().destinataire.type == 'autre'
           && request.resource.data.jeton is string
           && request.resource.data.jeton == mission().get('suiviToken', '')
+          && request.resource.data.cle is string
+          && request.resource.data.cle.matches('^[0-9]{12}$')
+          && request.resource.data.cle == get(/databases/$(database)/documents/missions/$(missionId)/prive/suivi).data.cle
           && avisValide()
         );
 

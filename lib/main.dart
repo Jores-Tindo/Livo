@@ -12,9 +12,15 @@ Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
   // Généré par `flutterfire configure` (fichier lib/firebase_options.dart).
-  await Firebase.initializeApp(
-    options: DefaultFirebaseOptions.currentPlatform,
-  );
+  try {
+    await Firebase.initializeApp(
+      options: DefaultFirebaseOptions.currentPlatform,
+    );
+  } on FirebaseException catch (e) {
+    if (e.code != 'duplicate-app') {
+      rethrow;
+    }
+  }
 
   // Notifications locales + toasts (écoute les missions de l'utilisateur).
   await NotificationsLocales.instance.initialiser();
